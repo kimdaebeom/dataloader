@@ -22,6 +22,19 @@ class BaseConverter(ABC):
         """Raise a useful error when required source metadata is missing."""
         return None
 
+    def validate_options(
+        self,
+        link_mode,
+        start_lidar_frame=None,
+        end_lidar_frame=None,
+    ):
+        """Raise when converter-specific options cannot be supported."""
+        return None
+
+    def materialize_timeline(self, source, sequence_dir, verbose=False):
+        """Return events, optionally extracting containerized source data."""
+        return self.read_timeline(source)
+
     def convert_poses(self, source, sequence_dir, present_sensors):
         """Convert available poses and return the manifest pose mapping."""
         return {}

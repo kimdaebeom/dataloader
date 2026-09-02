@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>dataloader</name>
-  <version>0.1.1</version>
+  <version>0.2.0</version>
   <description>Unified converter, Python reader, validator, and ROS player for autonomous driving datasets.</description>
 
   <maintainer email="kimdaebeom@users.noreply.github.com">Kim Daebeom</maintainer>
@@ -19,14 +19,17 @@
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-tk</exec_depend>
   <exec_depend condition="$ROS_VERSION == 1">roslaunch</exec_depend>
   <exec_depend condition="$ROS_VERSION == 2">ament_index_python</exec_depend>
   <exec_depend condition="$ROS_VERSION == 2">launch_ros</exec_depend>
+  <exec_depend condition="$ROS_VERSION == 2">rosbag2_interfaces</exec_depend>
+  <exec_depend condition="$ROS_VERSION == 2">rosbag2_storage_mcap</exec_depend>
 
-  <!-- Optional at runtime for selected HeLiPR topics:
+  <!-- Optional at runtime for selected topics:
        - novatel_gps_msgs is required only when publishing inspva.
-       - livox_ros_driver (ROS 1) or livox_ros_driver2 (ROS 2) is required
-         only when publishing livox_avia. -->
+       - a Livox CustomMsg package is required only when publishing Livox data;
+         the bundled installer provides livox_ros_driver2 for ROS 1 and ROS 2. -->
 
   <export>
     <build_type condition="$ROS_VERSION == 1">catkin</build_type>

@@ -1,0 +1,31 @@
+# Converted dataset root:
+#   ${data_root}/ros2_mcap/${sequence}/manifest.yaml
+data_root: /data/converted
+dataset: ros2_mcap
+sequence: example_sequence
+
+# Open the dashboard without a preselected source. Its Choose folder button
+# accepts a converted sequence (manifest.yaml) or ROS 2 bag (metadata.yaml).
+select_folder: true
+initial_directory: ""
+input_path: ""
+
+play_rate: 1.0
+loop: false
+keyboard_control: true
+control_ui: true
+start_paused: true
+# Applies only when an original metadata.yaml ROS 2 bag is selected.
+raw_bag_start_paused: false
+
+primary_lidar: livox
+start_lidar_frame: 0
+end_lidar_frame: -1
+
+publish:
+  livox: true
+  imu: true
+  gps: true
+
+transform:
+  enabled: false

@@ -1,0 +1,5 @@
+<launch>
+  <include file="$(find dataloader)/launch/player.launch">
+    <arg name="config" value="$(find dataloader)/config/ros2_mcap.yaml"/>
+  </include>
+</launch>

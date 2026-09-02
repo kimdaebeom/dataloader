@@ -77,3 +77,32 @@ Each `pcd/*.bin` file stores little-endian `float32 [x, y, z, intensity]` record
 Native KITTI/KITTI Odometry layouts are not currently supported.
 
 </details>
+
+<a id="ros2-mcap"></a>
+<details>
+<summary><strong>ROS 2 MCAP bags</strong></summary>
+
+<br>
+
+The `ros2_mcap` adapter accepts a ROS 2 bag directory containing
+`metadata.yaml` and one or more MCAP files. Source topic names are discovered
+from metadata; each supported message type must appear exactly once, unless
+the standard preferred topic disambiguates multiple candidates.
+
+| Message type | Normalized output topic | Converted data |
+| --- | --- | --- |
+| `livox_ros_driver2/msg/CustomMsg` | `/livox/lidar` | Packed Livox point frames |
+| `sensor_msgs/msg/Imu` | `/livox/imu` | IMU values and covariances |
+| `sensor_msgs/msg/NavSatFix` | `/gps/fix` | GNSS status, position, and covariance |
+
+ROS is not required for conversion. Embedded schema names are checked before
+decoding. Only `copy` storage is supported because messages must be extracted
+from the bag.
+
+ROS source builds should install the Python MCAP reader before conversion:
+
+```bash
+python3 -m pip install "mcap>=1.3,<2"
+```
+
+</details>

@@ -22,6 +22,53 @@ Copy a config before editing it when you need reproducible experiment settings.
 
 </details>
 
+<a id="mcap-folder-picker"></a>
+<details open>
+<summary><strong>ROS 2 MCAP folder picker</strong></summary>
+
+<br>
+
+Launch the player without editing a sequence path:
+
+```bash
+# ROS 1: converted ROS 2 MCAP sequences only
+roslaunch dataloader mcap_player.launch
+
+# ROS 2: converted ROS 2 MCAP sequences or original ROS 2 bags
+ros2 launch dataloader mcap_player.launch.py
+```
+
+The desktop dashboard opens first. Select **Choose folder** in its Source card,
+then choose one of these folders:
+
+- A converted `ros2_mcap` sequence containing `manifest.yaml`. The unified
+  player publishes the configured Livox, IMU, and GNSS topics.
+- An original ROS 2 bag containing `metadata.yaml`. On ROS 2, the launcher
+  delegates playback to `ros2 bag play` using the configured rate, loop, and
+  raw-bag pause settings. Original bags start immediately by default; set
+  `raw_bag_start_paused: true` if a paused start is preferred.
+
+Selecting a parent folder is also supported. If several playable folders are
+found within three directory levels, a second dialog lists them for selection.
+The same dashboard provides play/pause, stop, live speed, loop, progress,
+elapsed time, event counts, and the active source path.
+
+For non-interactive use, disable `select_folder` and set `input_path` in the
+MCAP config. `DATALOADER_PLAYBACK_PATH` can also preselect a path for scripted
+or remote sessions.
+
+The graphical picker uses Python Tk, with Zenity as a fallback. Install Livox
+playback dependencies from their official version-pinned sources with:
+
+```bash
+./scripts/install_livox_ros_dependencies.sh
+```
+
+The installer is independent of other workspaces on the computer. See
+[Installation](installation.md#livox-playback-dependencies) for details.
+
+</details>
+
 <a id="required-selection"></a>
 <details>
 <summary><strong>Required selection</strong></summary>
@@ -51,11 +98,26 @@ The player selects the time interval from the primary LiDAR frame indices, then 
 ```yaml
 play_rate: 1.0
 loop: false
+control_ui: true
 keyboard_control: true
 start_paused: true
 ```
 
-Press `Space` to play or pause and `Q` to stop. Disable keyboard control for non-interactive launches and set `start_paused: false` if playback should begin immediately.
+With `control_ui: true`, use the dashboard to:
+
+- Play, pause, stop, and replay from the beginning.
+- Change playback speed between `0.25x` and `4x` while playing.
+- Enable looping and monitor progress, elapsed time, and event count.
+
+`Space` toggles play/pause and `Esc` stops while the dashboard is focused.
+Closing the window stops playback cleanly. For original ROS 2 bags, pause,
+resume, and live rate changes use the rosbag2 player services; stop before
+changing the loop setting.
+
+If no graphical display is available, the player falls back to terminal
+controls. Press `Space` to play or pause and `Q` to quit. Disable
+`keyboard_control` for non-interactive launches and set `start_paused: false`
+if playback should begin immediately.
 
 </details>
 
@@ -142,6 +204,9 @@ transform:
 
 <br>
 
-`livox_avia` requires `livox_ros_driver` on ROS 1 or `livox_ros_driver2` on ROS 2. `inspva` requires `novatel_gps_msgs`. These dependencies are checked only when the corresponding stream is enabled.
+`livox_avia` requires a Livox `CustomMsg` package. The bundled dependency
+installer provides `livox_ros_driver2` for both ROS 1 and ROS 2 without using
+another local workspace. `inspva` requires `novatel_gps_msgs`. These
+dependencies are checked only when the corresponding stream is enabled.
 
 </details>

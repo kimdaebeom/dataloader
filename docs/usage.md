@@ -8,13 +8,14 @@ Conversion, reading, inspection, and validation do not require ROS. Replace the 
 
 <br>
 
-A Python installation provides four commands:
+A Python installation provides five commands:
 
 | Command | Purpose |
 | --- | --- |
 | `dataloader-convert` | Convert one sequence |
 | `dataloader-convert-many` | Convert multiple sequences |
 | `dataloader-info` | Summarize a converted sequence |
+| `dataloader-mcap-bags` | Recursively convert supported ROS 2 MCAP bags |
 | `dataloader-validate` | Validate format and referenced files |
 
 `python -m dataloader` is equivalent to `dataloader-convert`.
@@ -63,6 +64,25 @@ result = convert_dataset(
 )
 print(result["manifest_path"])
 ```
+
+Convert every supported MCAP bag found recursively under a directory:
+
+```bash
+dataloader-mcap-bags \
+  --source-root /data/raw/ros2_bags \
+  --output-root /data/converted \
+  --scratch-root /tmp/mcap-conversion \
+  --verbose
+```
+
+Use `--scratch-root` when source and output share a mechanical drive. Each bag
+is decoded and validated on the scratch disk, then copied to a hidden output
+directory and atomically published. Existing output is preserved if conversion,
+copying, or validation fails.
+
+Nested source paths become collision-safe sequence names. For example,
+`day_01/run_01` becomes `day_01__run_01` under
+`/data/converted/ros2_mcap/`.
 
 </details>
 

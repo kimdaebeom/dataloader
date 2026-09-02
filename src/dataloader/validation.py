@@ -133,6 +133,32 @@ def validate_dataset(sequence_dir):
         report.add("error", "invalid_sensors", "manifest sensors must be a mapping")
         sensors = {}
 
+    for sensor, spec in sensors.items():
+        frame_metadata = spec.get("frame_metadata")
+        if not frame_metadata:
+            continue
+        metadata_name = Path(frame_metadata)
+        if metadata_name.is_absolute():
+            report.add(
+                "error",
+                "sensor_metadata_path",
+                "{} frame metadata path must be relative".format(sensor),
+            )
+            continue
+        metadata_path = (root / metadata_name).resolve()
+        if metadata_path != root and root not in metadata_path.parents:
+            report.add(
+                "error",
+                "sensor_metadata_path",
+                "{} frame metadata path escapes the sequence directory".format(sensor),
+            )
+        elif not metadata_path.is_file():
+            report.add(
+                "error",
+                "sensor_metadata_missing",
+                "{} frame metadata not found: {}".format(sensor, metadata_path),
+            )
+
     timeline_name = Path(manifest.get("timeline", "timeline.csv"))
     if timeline_name.is_absolute():
         report.add("error", "timeline_path", "timeline path must be relative")

@@ -73,6 +73,8 @@ _DTYPES = {
     ),
 }
 
+_DTYPES["livox_custom"] = _DTYPES["helipr_livox_avia"]
+
 _AEVA_WITHOUT_INTENSITY = _packed_dtype(
     [
         ("x", "<f4", 0),

@@ -148,6 +148,34 @@ DATASET_DEFINITIONS = {
             },
         },
     },
+    "ros2_mcap": {
+        "primary_lidar": "livox",
+        "sensors": {
+            "livox": {
+                "kind": "livox_custom",
+                "format": "livox_custom",
+                "out_dir": "sensors/lidar/livox",
+                "suffix": ".bin",
+                "topic": "/livox/lidar",
+                "frame_id": "livox_frame",
+                "frame_metadata": "sensors/lidar/livox_frames.csv",
+            },
+            "imu": {
+                "kind": "csv",
+                "format": "ros_imu",
+                "out_file": "sensors/imu/imu.csv",
+                "topic": "/livox/imu",
+                "frame_id": "livox_frame",
+            },
+            "gps": {
+                "kind": "csv",
+                "format": "ros_navsatfix",
+                "out_file": "sensors/gps/navsatfix.csv",
+                "topic": "/gps/fix",
+                "frame_id": "gps",
+            },
+        },
+    },
 }
 
 

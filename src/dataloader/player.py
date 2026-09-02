@@ -3,10 +3,13 @@ import csv
 import os
 import re
 import select
+import signal
 import shutil
 import struct
+import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 from bisect import bisect_left, bisect_right
@@ -44,6 +47,12 @@ except Exception:
 from dataloader.common import resolve_sequence_dir
 from dataloader.lidar import AEVA_INTENSITY_THRESHOLD_NS, read_structured_points
 from dataloader.pose_utils import matrix_to_quat, quat_to_matrix, timestamp_to_ns
+from dataloader.playback_selection import (
+    PlaybackInput,
+    build_ros2_bag_play_command,
+    discover_playback_inputs,
+    select_playback_input,
+)
 from dataloader.ros_compat import ros as rospy
 from dataloader.ros_compat import stamp_from_ns
 
@@ -250,9 +259,12 @@ def _semantic_kitti_velodyne(path, timestamp_ns, frame_id):
     )
 
 
-def _helipr_livox_avia(path, timestamp_ns, frame_id):
+def _helipr_livox_avia(path, timestamp_ns, frame_id, frame_metadata=None):
     if CustomMsg is None or CustomPoint is None:
-        raise RuntimeError("livox_ros_driver is required to publish livox_avia")
+        raise RuntimeError(
+            "livox_ros_driver2 (or a compatible Livox CustomMsg package) is "
+            "required to publish Livox data"
+        )
     point_step = 19
     data = path.read_bytes()
     if len(data) % point_step:
@@ -264,6 +276,9 @@ def _helipr_livox_avia(path, timestamp_ns, frame_id):
     msg = CustomMsg()
     msg.header.stamp = _stamp_from_ns(timestamp_ns)
     msg.header.frame_id = frame_id
+    msg.timebase = int(timestamp_ns)
+    if frame_metadata is not None:
+        msg.lidar_id = int(frame_metadata[1])
     for offset in range(0, len(data) - point_step + 1, point_step):
         x, y, z, reflectivity, tag, line, offset_time = struct.unpack_from("<fffBBBI", data, offset)
         point = CustomPoint()
@@ -276,6 +291,13 @@ def _helipr_livox_avia(path, timestamp_ns, frame_id):
         point.offset_time = offset_time
         msg.points.append(point)
     msg.point_num = len(msg.points)
+    if frame_metadata is not None and int(frame_metadata[2]) != msg.point_num:
+        raise ValueError(
+            "Livox frame metadata declares {} points, decoded {}".format(
+                frame_metadata[2],
+                msg.point_num,
+            )
+        )
     return msg
 
 
@@ -346,14 +368,19 @@ POINTCLOUD_READERS["helipr_aeva"] = _helipr_aeva
 
 
 class UnifiedDatasetPlayer:
-    def __init__(self):
+    def __init__(self, sequence_dir=None):
         data_root = rospy.get_param("~data_root", "")
         dataset = rospy.get_param("~dataset", "")
         sequence = rospy.get_param("~sequence", "")
-        if not data_root or not dataset or not sequence:
-            raise RuntimeError("~data_root, ~dataset, and ~sequence are required")
-
-        self.sequence_dir = resolve_sequence_dir(data_root, dataset, sequence)
+        if sequence_dir is None:
+            if not data_root or not dataset or not sequence:
+                raise RuntimeError(
+                    "~data_root, ~dataset, and ~sequence are required when no "
+                    "playback folder is selected"
+                )
+            self.sequence_dir = resolve_sequence_dir(data_root, dataset, sequence)
+        else:
+            self.sequence_dir = Path(sequence_dir).expanduser().resolve()
         with (self.sequence_dir / "manifest.yaml").open("r") as handle:
             self.manifest = yaml.safe_load(handle)
         self.events = _read_timeline(self.sequence_dir / self.manifest["timeline"])
@@ -375,18 +402,28 @@ class UnifiedDatasetPlayer:
         self.progress_bar_width = int(rospy.get_param("~progress_bar_width", 28))
         self.term = self._open_terminal()
         self.keyboard_control = bool(rospy.get_param("~keyboard_control", True))
+        self.control_ui = bool(rospy.get_param("~control_ui", False))
         self.start_paused = bool(rospy.get_param("~start_paused", True))
         self.paused = self.start_paused
         self.keyboard_fd = None
         self.keyboard_close_fd = False
         self.keyboard_attr = None
-        self._open_keyboard()
+        self._control_lock = threading.RLock()
+        self._playback_thread = None
+        self.stop_requested = False
+        self.playback_state = "ready"
+        self.playback_error = ""
+        self.current_event_index = 0
+        self.current_event_stamp = 0
+        if not self.control_ui:
+            self._open_keyboard()
         self.pose_stamps = []
         self.pose_mats = []
         self.static_transform = np.eye(4, dtype=np.float64)
         self.pose_pub = None
 
         self.csv_cache = {}
+        self.frame_metadata_cache = {}
         self.publishers = {}
         self.clock_pub = None
         self.play_event_counts = {}
@@ -408,6 +445,116 @@ class UnifiedDatasetPlayer:
         if sensor not in self.manifest.get("sensors", {}):
             return False
         return bool(self.publish_flags.get(sensor, False))
+
+    def play(self):
+        """Start or resume playback from the desktop controller."""
+        with self._control_lock:
+            if self._playback_thread is not None and self._playback_thread.is_alive():
+                if self.stop_requested or self.playback_state == "completed":
+                    return
+                self.paused = False
+                self.playback_state = "playing"
+                return
+            self.stop_requested = False
+            self.paused = False
+            self.playback_error = ""
+            self.current_event_index = 0
+            self.current_event_stamp = self.start_stamp
+            self.published_counts.clear()
+            self.playback_state = "playing"
+            self._playback_thread = threading.Thread(
+                target=self._run_in_background,
+                daemon=True,
+            )
+            thread = self._playback_thread
+        thread.start()
+
+    def _run_in_background(self):
+        try:
+            self.run()
+        except Exception as exc:
+            rospy.logwarn("playback failed: %s", exc)
+            self.report_error(str(exc))
+        finally:
+            with self._control_lock:
+                self._playback_thread = None
+
+    def pause(self):
+        """Pause playback without losing the current event position."""
+        with self._control_lock:
+            if self.playback_state == "playing":
+                self.paused = True
+                self.playback_state = "paused"
+
+    def toggle(self):
+        with self._control_lock:
+            playing = self.playback_state == "playing"
+        if playing:
+            self.pause()
+        else:
+            self.play()
+
+    def stop(self):
+        """Stop playback; the next Play starts from the beginning."""
+        with self._control_lock:
+            self.stop_requested = True
+            self.paused = False
+            active = self._playback_thread is not None and self._playback_thread.is_alive()
+            self.playback_state = "stopping" if active else "stopped"
+            self.current_event_index = 0
+            self.current_event_stamp = self.start_stamp
+
+    def close(self):
+        self.stop()
+        rospy.signal_shutdown("playback window closed")
+
+    def set_rate(self, value):
+        value = float(value)
+        if value <= 0:
+            raise ValueError("playback rate must be greater than zero")
+        with self._control_lock:
+            self.play_rate = value
+
+    def set_loop(self, enabled):
+        with self._control_lock:
+            self.loop = bool(enabled)
+
+    def report_error(self, message, fatal=True):
+        with self._control_lock:
+            self.playback_error = str(message)
+            if fatal:
+                self.playback_state = "error"
+
+    def snapshot(self):
+        with self._control_lock:
+            duration = max(0.0, (self.end_stamp - self.start_stamp) * 1e-9)
+            current = max(
+                0.0,
+                min(duration, (self.current_event_stamp - self.start_stamp) * 1e-9),
+            )
+            total = len(self.play_events)
+            progress = self.current_event_index * 100.0 / total if total else 0.0
+            sensors = ", ".join(sorted(self.play_event_counts)) or "no sensors"
+            return {
+                "state": self.playback_state,
+                "progress": progress,
+                "current_time": current,
+                "duration": duration,
+                "current_event": self.current_event_index,
+                "total_events": total,
+                "rate": self.play_rate,
+                "loop": self.loop,
+                "detail": sensors,
+                "error": self.playback_error,
+            }
+
+    def enable_terminal_control(self):
+        """Restore legacy controls when the graphical interface is unavailable."""
+        self.control_ui = False
+        self.stop_requested = False
+        self.playback_state = "ready"
+        self.paused = self.start_paused
+        self._open_keyboard()
 
     def _prepare_range(self):
         lidar_events = [event for event in self.events if event["sensor"] == self.primary_lidar]
@@ -612,14 +759,21 @@ class UnifiedDatasetPlayer:
                 self.publishers[sensor] = rospy.Publisher(topic, Image, queue_size=10)
             elif kind == "livox_custom":
                 if CustomMsg is None:
-                    raise RuntimeError("livox_ros_driver is required to publish {}".format(sensor))
+                    raise RuntimeError(
+                        "livox_ros_driver2 (or a compatible Livox CustomMsg "
+                        "package) is required to publish {}".format(sensor)
+                    )
                 self.publishers[sensor] = rospy.Publisher(topic, CustomMsg, queue_size=10)
             elif spec["format"] == "mulran_gps":
+                self.publishers[sensor] = rospy.Publisher(topic, NavSatFix, queue_size=100)
+            elif spec["format"] == "ros_navsatfix":
                 self.publishers[sensor] = rospy.Publisher(topic, NavSatFix, queue_size=100)
             elif spec["format"] == "xsens_imu":
                 self.publishers[sensor] = rospy.Publisher(topic, Imu, queue_size=100)
                 if bool(self.publish_flags.get("imu_mag", False)):
                     self.publishers["imu_mag"] = rospy.Publisher(spec.get("mag_topic", "/imu/mag"), MagneticField, queue_size=100)
+            elif spec["format"] == "ros_imu":
+                self.publishers[sensor] = rospy.Publisher(topic, Imu, queue_size=100)
             elif spec["format"] == "novatel_inspva":
                 if Inspva is None:
                     raise RuntimeError("novatel_gps_msgs is required to publish inspva")
@@ -629,6 +783,11 @@ class UnifiedDatasetPlayer:
         for sensor, spec in self.manifest.get("sensors", {}).items():
             if spec["kind"] == "csv" and self._sensor_enabled(sensor):
                 self.csv_cache[sensor] = _load_csv_rows(self.sequence_dir / spec["out_file"])
+            frame_metadata = spec.get("frame_metadata")
+            if frame_metadata and self._sensor_enabled(sensor):
+                self.frame_metadata_cache[sensor] = _load_csv_rows(
+                    self.sequence_dir / frame_metadata
+                )
 
     def _prepare_transform(self):
         if not self.transform_enabled:
@@ -707,39 +866,59 @@ class UnifiedDatasetPlayer:
     def run(self):
         if not self.play_events:
             rospy.logwarn("no events selected for playback")
+            with self._control_lock:
+                self.playback_state = "completed"
             return
         try:
+            with self._control_lock:
+                self.playback_state = "paused" if self.paused else "playing"
+                self.playback_error = ""
+                self.current_event_index = 0
+                self.current_event_stamp = self.start_stamp
             self.play_start_wall_time = time.monotonic()
-            while not rospy.is_shutdown():
+            while not rospy.is_shutdown() and not self.stop_requested:
                 self.play_start_wall_time = time.monotonic()
                 self.last_progress_log_time = 0.0
                 self.last_progress_percent = -1.0
                 previous_stamp = None
                 for index, event in enumerate(self.play_events, start=1):
-                    if rospy.is_shutdown():
+                    if rospy.is_shutdown() or self.stop_requested:
                         return
                     self._wait_if_paused(index, event)
-                    if rospy.is_shutdown():
+                    if rospy.is_shutdown() or self.stop_requested:
                         return
                     if previous_stamp is not None:
-                        delay = (event["timestamp_ns"] - previous_stamp) * 1e-9 / max(self.play_rate, 1e-9)
-                        if delay > 0:
-                            self._controlled_sleep(delay, index, event)
+                        dataset_delay = (event["timestamp_ns"] - previous_stamp) * 1e-9
+                        if dataset_delay > 0:
+                            self._controlled_sleep(dataset_delay, index, event)
                     self._wait_if_paused(index, event)
-                    if rospy.is_shutdown():
+                    if rospy.is_shutdown() or self.stop_requested:
                         return
                     self._publish_clock(event["timestamp_ns"])
                     self._publish_event(event)
+                    with self._control_lock:
+                        self.current_event_index = index
+                        self.current_event_stamp = event["timestamp_ns"]
                     self._maybe_log_progress(index, event)
                     previous_stamp = event["timestamp_ns"]
                 self._maybe_log_progress(len(self.play_events), self.play_events[-1], force=True)
                 self._term_newline()
                 self._term_line("{} published {}".format(self._color("playback completed:", "1;32"), self._format_counts(self.published_counts)))
                 if not self.loop:
+                    with self._control_lock:
+                        self.playback_state = "completed"
                     return
                 self._term_line(self._color("loop enabled: restarting playback", "1;33"))
                 self.published_counts.clear()
+                with self._control_lock:
+                    self.current_event_index = 0
+                    self.current_event_stamp = self.start_stamp
         finally:
+            with self._control_lock:
+                if self.stop_requested and not rospy.is_shutdown():
+                    self.playback_state = "stopped"
+                    self.current_event_index = 0
+                    self.current_event_stamp = self.start_stamp
             self._restore_keyboard()
 
     def _poll_keyboard(self):
@@ -749,7 +928,9 @@ class UnifiedDatasetPlayer:
             while select.select([self.keyboard_fd], [], [], 0.0)[0]:
                 char = os.read(self.keyboard_fd, 1)
                 if char == b" ":
-                    self.paused = not self.paused
+                    with self._control_lock:
+                        self.paused = not self.paused
+                        self.playback_state = "paused" if self.paused else "playing"
                     return
                 if char in (b"q", b"Q"):
                     rospy.signal_shutdown("keyboard quit")
@@ -761,33 +942,56 @@ class UnifiedDatasetPlayer:
         total_events = len(self.play_events)
         event_percent = (event_index * 100.0) / total_events if total_events else 0.0
         bar = self._color(self._progress_bar(event_percent), "1;33")
+        prompt = "use dashboard to play" if self.control_ui else "press SPACE to play"
         self._term_status(
-            "{} [{}] {:5.1f}% | ev {}/{} | press SPACE to play | q quit"
-            .format(self._color("paused", "1;33"), bar, event_percent, event_index, total_events)
+            "{} [{}] {:5.1f}% | ev {}/{} | {}"
+            .format(
+                self._color("paused", "1;33"),
+                bar,
+                event_percent,
+                event_index,
+                total_events,
+                prompt,
+            )
         )
 
     def _wait_if_paused(self, event_index, event):
         self._poll_keyboard()
         pause_start = None
-        while self.paused and not rospy.is_shutdown():
+        while self.paused and not rospy.is_shutdown() and not self.stop_requested:
             if pause_start is None:
                 pause_start = time.monotonic()
             self._pause_status(event_index, event)
-            rospy.sleep(0.05)
+            # This process publishes /clock, so pausing in ROS time would
+            # deadlock while no dataset event can advance simulated time.
+            time.sleep(0.05)
             self._poll_keyboard()
         if pause_start is None:
             return 0.0
         return time.monotonic() - pause_start
 
-    def _controlled_sleep(self, delay, event_index, event):
-        end_time = time.monotonic() + delay
-        while not rospy.is_shutdown():
+    def _controlled_sleep(self, dataset_delay, event_index, event):
+        remaining_dataset_time = dataset_delay
+        previous_wall_time = time.monotonic()
+        while not rospy.is_shutdown() and not self.stop_requested:
             self._poll_keyboard()
-            end_time += self._wait_if_paused(event_index, event)
-            remaining = end_time - time.monotonic()
-            if remaining <= 0:
+            paused_duration = self._wait_if_paused(event_index, event)
+            now = time.monotonic()
+            if paused_duration > 0:
+                previous_wall_time = now
+                continue
+            if self.paused:
+                previous_wall_time = now
+                continue
+            with self._control_lock:
+                rate = max(self.play_rate, 1e-9)
+            remaining_dataset_time -= (now - previous_wall_time) * rate
+            previous_wall_time = now
+            if remaining_dataset_time <= 0:
                 return
-            rospy.sleep(min(0.05, remaining))
+            # Playback pacing must use wall time because this player advances
+            # simulated time only when it publishes the next dataset event.
+            time.sleep(min(0.05, remaining_dataset_time / rate))
 
     def _maybe_log_progress(self, event_index, event, force=False):
         total_events = len(self.play_events)
@@ -858,7 +1062,14 @@ class UnifiedDatasetPlayer:
                 self.published_counts[sensor] += 1
             elif spec["kind"] == "livox_custom":
                 transform = self._event_transform(event["timestamp_ns"])
-                msg = _helipr_livox_avia(path, event["timestamp_ns"], self._frame_for(sensor, spec))
+                msg = _helipr_livox_avia(
+                    path,
+                    event["timestamp_ns"],
+                    self._frame_for(sensor, spec),
+                    self.frame_metadata_cache.get(sensor, {}).get(
+                        event["timestamp_ns"]
+                    ),
+                )
                 if transform is not None and bool(self.transform_config.get("apply_to_pointcloud", True)):
                     msg = _transform_livox_msg(msg, transform)
                     msg.header.frame_id = self.transform_config.get("output_frame_id", msg.header.frame_id)
@@ -873,6 +1084,11 @@ class UnifiedDatasetPlayer:
                 if msg:
                     self.publishers[sensor].publish(msg)
                     self.published_counts[sensor] += 1
+            elif spec["format"] == "ros_navsatfix":
+                msg = self._ros_navsatfix_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
+                if msg:
+                    self.publishers[sensor].publish(msg)
+                    self.published_counts[sensor] += 1
             elif spec["format"] == "xsens_imu":
                 imu_msg, mag_msg = self._imu_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
                 if imu_msg:
@@ -881,6 +1097,11 @@ class UnifiedDatasetPlayer:
                 if mag_msg and "imu_mag" in self.publishers:
                     self.publishers["imu_mag"].publish(mag_msg)
                     self.published_counts["imu_mag"] += 1
+            elif spec["format"] == "ros_imu":
+                msg = self._ros_imu_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
+                if msg:
+                    self.publishers[sensor].publish(msg)
+                    self.published_counts[sensor] += 1
             elif spec["format"] == "novatel_inspva":
                 msg = self._inspva_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
                 if msg:
@@ -916,6 +1137,22 @@ class UnifiedDatasetPlayer:
             msg.position_covariance[index] = float(row[4 + index])
         return msg
 
+    def _ros_navsatfix_msg(self, timestamp_ns, row, frame_id):
+        if row is None or len(row) < 16:
+            return None
+        msg = NavSatFix()
+        msg.header.stamp = _stamp_from_ns(timestamp_ns)
+        msg.header.frame_id = frame_id
+        msg.status.status = int(row[1])
+        msg.status.service = int(row[2])
+        msg.latitude = float(row[3])
+        msg.longitude = float(row[4])
+        msg.altitude = float(row[5])
+        for index in range(9):
+            msg.position_covariance[index] = float(row[6 + index])
+        msg.position_covariance_type = int(row[15])
+        return msg
+
     def _imu_msg(self, timestamp_ns, row, frame_id):
         if row is None or len(row) < 8:
             return None, None
@@ -946,6 +1183,30 @@ class UnifiedDatasetPlayer:
             mag_msg.magnetic_field.z = float(row[16])
         return msg, mag_msg
 
+    def _ros_imu_msg(self, timestamp_ns, row, frame_id):
+        if row is None or len(row) < 38:
+            return None
+        msg = Imu()
+        msg.header.stamp = _stamp_from_ns(timestamp_ns)
+        msg.header.frame_id = frame_id
+        msg.orientation.x = float(row[1])
+        msg.orientation.y = float(row[2])
+        msg.orientation.z = float(row[3])
+        msg.orientation.w = float(row[4])
+        for index in range(9):
+            msg.orientation_covariance[index] = float(row[5 + index])
+        msg.angular_velocity.x = float(row[14])
+        msg.angular_velocity.y = float(row[15])
+        msg.angular_velocity.z = float(row[16])
+        for index in range(9):
+            msg.angular_velocity_covariance[index] = float(row[17 + index])
+        msg.linear_acceleration.x = float(row[26])
+        msg.linear_acceleration.y = float(row[27])
+        msg.linear_acceleration.z = float(row[28])
+        for index in range(9):
+            msg.linear_acceleration_covariance[index] = float(row[29 + index])
+        return msg
+
     def _inspva_msg(self, timestamp_ns, row, frame_id):
         if row is None or len(row) < 11 or Inspva is None:
             return None
@@ -968,9 +1229,322 @@ class UnifiedDatasetPlayer:
         return msg
 
 
+def _configured_playback_input():
+    input_path = rospy.get_param("~input_path", "")
+    select_folder = bool(rospy.get_param("~select_folder", False))
+    initial_directory = rospy.get_param("~initial_directory", "")
+    if not initial_directory:
+        data_root = rospy.get_param("~data_root", "")
+        dataset = rospy.get_param("~dataset", "")
+        if data_root:
+            initial_directory = str(Path(data_root).expanduser() / dataset)
+
+    if input_path:
+        candidates = discover_playback_inputs(input_path)
+        if not candidates:
+            raise FileNotFoundError(
+                "no manifest.yaml or ROS 2 metadata.yaml found under {}".format(
+                    input_path
+                )
+            )
+        if len(candidates) != 1:
+            raise RuntimeError(
+                "~input_path contains {} playable folders; select one specific "
+                "sequence or bag folder".format(len(candidates))
+            )
+        return candidates[0]
+    if select_folder:
+        selected = select_playback_input(initial_directory)
+        if selected is None:
+            raise RuntimeError("playback folder selection was cancelled")
+        return selected
+    return None
+
+
+def _raw_bag_command(bag_dir):
+    if os.environ.get("ROS_VERSION") != "2":
+        raise RuntimeError("raw ROS 2 bag playback requires a ROS 2 environment")
+    play_rate = float(rospy.get_param("~play_rate", 1.0))
+    loop = bool(rospy.get_param("~loop", False))
+    start_paused = bool(rospy.get_param("~raw_bag_start_paused", False))
+    return build_ros2_bag_play_command(
+        bag_dir,
+        play_rate=play_rate,
+        loop=loop,
+        start_paused=start_paused,
+    )
+
+
+def _stop_process_group(process, first_signal=signal.SIGINT):
+    if process.poll() is not None:
+        return process.returncode
+    os.killpg(process.pid, first_signal)
+    try:
+        return process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            return process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            return process.wait()
+
+
+def _play_raw_ros2_bag(bag_dir):
+    command = _raw_bag_command(bag_dir)
+    rospy.loginfo("playing ROS 2 bag: %s", bag_dir)
+    process = subprocess.Popen(command, start_new_session=True)
+    try:
+        while process.poll() is None and not rospy.is_shutdown():
+            time.sleep(0.1)
+        if process.poll() is None:
+            return_code = _stop_process_group(process)
+        else:
+            return_code = process.returncode
+    except KeyboardInterrupt:
+        return_code = _stop_process_group(process)
+    finally:
+        if process.poll() is None:
+            _stop_process_group(process, first_signal=signal.SIGTERM)
+    if return_code not in (0, -signal.SIGINT, -signal.SIGTERM):
+        raise RuntimeError("ros2 bag play exited with status {}".format(return_code))
+
+
+class Ros2BagPlaybackController:
+    """Control ``ros2 bag play`` through its documented service interface."""
+
+    def __init__(self, bag_dir):
+        self.bag_dir = Path(bag_dir).expanduser().resolve()
+        self.rate = float(rospy.get_param("~play_rate", 1.0))
+        self.loop = bool(rospy.get_param("~loop", False))
+        self.process = None
+        self.state = "ready"
+        self.error = ""
+        self._lock = threading.RLock()
+
+    def _service_call(self, service, service_type, request="{}"):
+        result = subprocess.run(
+            ["ros2", "service", "call", service, service_type, request],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(
+                "ROS 2 playback control failed for {}: {}".format(
+                    service,
+                    detail or "unknown error",
+                )
+            )
+
+    def _monitor(self, process):
+        return_code = process.wait()
+        with self._lock:
+            if self.process is not process:
+                return
+            self.process = None
+            if self.state == "stopped":
+                return
+            if return_code == 0:
+                self.state = "completed"
+            elif return_code not in (-signal.SIGINT, -signal.SIGTERM):
+                self.state = "error"
+                self.error = "ros2 bag play exited with status {}".format(return_code)
+
+    def play(self):
+        with self._lock:
+            process = self.process
+            if process is not None and process.poll() is None:
+                should_resume = self.state == "paused"
+            else:
+                should_resume = False
+                command = build_ros2_bag_play_command(
+                    self.bag_dir,
+                    play_rate=self.rate,
+                    loop=self.loop,
+                    start_paused=False,
+                )
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                self.process = process
+                self.state = "playing"
+                self.error = ""
+                threading.Thread(
+                    target=self._monitor,
+                    args=(process,),
+                    daemon=True,
+                ).start()
+        if should_resume:
+            self._service_call(
+                "/rosbag2_player/resume",
+                "rosbag2_interfaces/srv/Resume",
+            )
+            with self._lock:
+                self.state = "playing"
+
+    def pause(self):
+        with self._lock:
+            active = self.process is not None and self.process.poll() is None
+        if not active:
+            return
+        self._service_call(
+            "/rosbag2_player/pause",
+            "rosbag2_interfaces/srv/Pause",
+        )
+        with self._lock:
+            self.state = "paused"
+
+    def toggle(self):
+        with self._lock:
+            playing = self.state == "playing"
+        if playing:
+            self.pause()
+        else:
+            self.play()
+
+    def stop(self):
+        with self._lock:
+            process = self.process
+            self.state = "stopped"
+        if process is not None and process.poll() is None:
+            _stop_process_group(process)
+        with self._lock:
+            if self.process is process:
+                self.process = None
+
+    def set_rate(self, value):
+        value = float(value)
+        if value <= 0:
+            raise ValueError("playback rate must be greater than zero")
+        with self._lock:
+            active = self.process is not None and self.process.poll() is None
+            self.rate = value
+        if active:
+            self._service_call(
+                "/rosbag2_player/set_rate",
+                "rosbag2_interfaces/srv/SetRate",
+                "{rate: %.6f}" % value,
+            )
+
+    def set_loop(self, enabled):
+        with self._lock:
+            if self.process is not None and self.process.poll() is None:
+                raise RuntimeError(
+                    "stop raw bag playback before changing the loop setting"
+                )
+            self.loop = bool(enabled)
+
+    def report_error(self, message, fatal=True):
+        with self._lock:
+            self.error = str(message)
+            if fatal:
+                self.state = "error"
+
+    def snapshot(self):
+        with self._lock:
+            detail = "Raw ROS 2 bag"
+            if self.process is not None and self.process.poll() is None:
+                detail = "Streaming original bag topics"
+            return {
+                "state": self.state,
+                "progress": None,
+                "current_time": 0.0,
+                "duration": 0.0,
+                "current_event": 0,
+                "total_events": 0,
+                "rate": self.rate,
+                "loop": self.loop,
+                "detail": detail,
+                "error": self.error,
+            }
+
+    def close(self):
+        self.stop()
+        rospy.signal_shutdown("playback window closed")
+
+
+def _controller_for_input(selected):
+    if selected.kind == "ros2_bag":
+        if os.environ.get("ROS_VERSION") != "2":
+            raise RuntimeError("original ROS 2 bags require a ROS 2 environment")
+        return Ros2BagPlaybackController(selected.path)
+    return UnifiedDatasetPlayer(sequence_dir=selected.path)
+
+
+def _run_dashboard(
+    controller=None,
+    source_path=None,
+    select_source=None,
+    controller_factory=None,
+):
+    from dataloader.playback_ui import run_playback_dashboard
+
+    run_playback_dashboard(
+        controller=controller,
+        source_path=source_path,
+        select_source=select_source,
+        controller_factory=controller_factory,
+        shutdown_requested=rospy.is_shutdown,
+    )
+
+
 def main():
     rospy.init_node("dataloader_player")
-    player = UnifiedDatasetPlayer()
+    control_ui = bool(rospy.get_param("~control_ui", False))
+    select_folder = bool(rospy.get_param("~select_folder", False))
+    input_path = rospy.get_param("~input_path", "")
+    environment_path = os.environ.get("DATALOADER_PLAYBACK_PATH", "")
+    if control_ui and select_folder and not input_path and not environment_path:
+        initial_directory = rospy.get_param("~initial_directory", "")
+        if not initial_directory:
+            data_root = rospy.get_param("~data_root", "")
+            dataset = rospy.get_param("~dataset", "")
+            if data_root:
+                initial_directory = str(Path(data_root).expanduser() / dataset)
+
+        def select_source():
+            return select_playback_input(initial_directory)
+
+        try:
+            _run_dashboard(
+                select_source=select_source,
+                controller_factory=_controller_for_input,
+            )
+            return
+        except Exception as exc:
+            rospy.logwarn(
+                "playback UI unavailable; using standalone folder selection: %s",
+                exc,
+            )
+
+    selected = _configured_playback_input()
+    if selected is not None and selected.kind == "ros2_bag":
+        if control_ui:
+            controller = _controller_for_input(selected)
+            try:
+                _run_dashboard(controller, selected.path)
+                return
+            except Exception as exc:
+                controller.stop()
+                rospy.logwarn("playback UI unavailable; using direct playback: %s", exc)
+        _play_raw_ros2_bag(selected.path)
+        return
+    sequence_dir = selected.path if isinstance(selected, PlaybackInput) else None
+    player = UnifiedDatasetPlayer(sequence_dir=sequence_dir)
+    if control_ui:
+        try:
+            _run_dashboard(player, player.sequence_dir)
+            return
+        except Exception as exc:
+            rospy.logwarn("playback UI unavailable; using terminal controls: %s", exc)
+            player.stop()
+            if player._playback_thread is not None:
+                player._playback_thread.join(timeout=1.0)
+            player.enable_terminal_control()
     player.run()
 
 

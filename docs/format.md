@@ -42,6 +42,10 @@ poses:
 
 Consumers should use the declared sensor `format`; binary records differ by sensor and dataset.
 
+Container-derived LiDAR streams may also declare a `frame_metadata` CSV. Livox
+streams use `timestamp_ns,lidar_id,point_num,frame_id` rows so ROS playback can
+restore the frame-level fields that are not repeated in each packed point.
+
 </details>
 
 <a id="timeline"></a>

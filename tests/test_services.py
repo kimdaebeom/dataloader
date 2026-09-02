@@ -14,6 +14,7 @@ from dataloader import (
     validate_dataset,
 )
 from dataloader.converters import get_converter
+from dataloader.mcap_batch import convert_mcap_bags
 
 
 class ServiceApiTest(unittest.TestCase):
@@ -165,6 +166,19 @@ class ServiceApiTest(unittest.TestCase):
             )
             self.assertNotEqual(linked.returncode, 0)
             self.assertIn("requires --link-mode copy", linked.stderr)
+
+    def test_mcap_scratch_and_output_roots_must_not_overlap(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "raw"
+            output_root = root / "converted"
+            source_root.mkdir()
+            with self.assertRaisesRegex(ValueError, "must not overlap"):
+                convert_mcap_bags(
+                    source_root,
+                    output_root,
+                    scratch_root=output_root / "scratch",
+                )
 
 
 if __name__ == "__main__":

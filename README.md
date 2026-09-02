@@ -9,7 +9,7 @@ Convert autonomous-driving datasets into one timestamped layout, then use the sa
 | Capability | Included |
 | --- | --- |
 | Unified data | `manifest.yaml`, `timeline.csv`, `sensors/`, and `poses/` |
-| Dataset adapters | [MulRan](https://sites.google.com/view/mulran-pr), [HeLiPR](https://sites.google.com/view/heliprdataset), [SemanticKITTI](https://www.semantic-kitti.org/) |
+| Dataset adapters | [MulRan](https://sites.google.com/view/mulran-pr), [HeLiPR](https://sites.google.com/view/heliprdataset), [SemanticKITTI](https://www.semantic-kitti.org/), and ROS 2 MCAP |
 | Python tools | Converter, batch conversion, reader, validator, and summary CLI |
 | LiDAR readers | Ouster, Velodyne, Livox Avia, and Aeva |
 | ROS playback | ROS 1 catkin and ROS 2 colcon, with time, topics, and pose transforms |
@@ -113,19 +113,44 @@ ros2 run dataloader dataloader_convert \
 <br>
 
 Choose a config from `config/` and set its dataset root and sequence.
+The desktop player opens before playback so you can choose the source folder
+and control play/pause, stop, live speed, loop, progress, and elapsed time in
+one window.
 
-#### ROS 1
+#### Config-based playback
 
 ```bash
+# ROS 1
 roslaunch dataloader player.launch \
   config:=$(rospack find dataloader)/config/mulran.yaml
-```
 
-#### ROS 2
-
-```bash
+# ROS 2
 ros2 launch dataloader player.launch.py \
   config:=$(ros2 pkg prefix dataloader)/share/dataloader/config/mulran.yaml
+```
+
+#### Folder-based MCAP playback
+
+```bash
+# ROS 1: converted MCAP sequences
+roslaunch dataloader mcap_player.launch
+
+# ROS 2: converted sequences or original ROS 2 bags
+ros2 launch dataloader mcap_player.launch.py
+```
+
+Select **Choose folder** in the dashboard. Converted sequences contain
+`manifest.yaml`; original ROS 2 bags contain `metadata.yaml`.
+
+For Livox playback, use a ROS source checkout. The bundled installer downloads
+version-pinned dependencies into the current workspace:
+
+```bash
+cd ~/ros2_ws/src/dataloader
+source /opt/ros/jazzy/setup.bash
+./scripts/install_livox_ros_dependencies.sh
+source ../../install/setup.bash
+ros2 launch dataloader mcap_player.launch.py
 ```
 
 </details>
@@ -149,6 +174,7 @@ ros2 launch dataloader player.launch.py \
 | [MulRan](https://sites.google.com/view/mulran-pr) | Yes | Ouster |
 | [HeLiPR](https://sites.google.com/view/heliprdataset) | Yes | Ouster, Velodyne, Livox Avia, Aeva |
 | [SemanticKITTI](https://www.semantic-kitti.org/) | Yes | Velodyne |
+| ROS 2 MCAP | Yes | Livox CustomMsg, IMU, NavSatFix |
 
 SemanticKITTI currently expects the preprocessed `pcd/` plus `odom_tum.txt` layout described in [Dataset layouts](https://github.com/kimdaebeom/dataloader/blob/master/docs/datasets.md#semantickitti). Native KITTI/KITTI Odometry input is not yet supported.
 

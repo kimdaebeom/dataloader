@@ -18,7 +18,13 @@ if("$ENV{ROS_VERSION}" STREQUAL "2")
     RENAME dataloader_convert
   )
   install(PROGRAMS
+    scripts/dataloader_mcap_bags.py
+    DESTINATION lib/${PROJECT_NAME}
+    RENAME dataloader_mcap_bags
+  )
+  install(PROGRAMS
     scripts/convert_sequences.sh
+    scripts/install_livox_ros_dependencies.sh
     DESTINATION lib/${PROJECT_NAME}
   )
   install(DIRECTORY
@@ -42,11 +48,13 @@ else()
 
   catkin_install_python(PROGRAMS
     scripts/dataloader_convert.py
+    scripts/dataloader_mcap_bags.py
     scripts/dataloader_player_node.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
   )
   install(PROGRAMS
     scripts/convert_sequences.sh
+    scripts/install_livox_ros_dependencies.sh
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
   )
   install(DIRECTORY

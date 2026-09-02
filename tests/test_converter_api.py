@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from mcap.writer import CompressionType, Writer
 
 from dataloader import available_datasets, convert_dataset
 from dataloader.converter import main as converter_main
@@ -18,8 +19,149 @@ class ConverterApiTest(unittest.TestCase):
     def test_available_datasets(self):
         self.assertEqual(
             available_datasets(),
-            ("helipr", "mulran", "semantic_kitti"),
+            ("helipr", "mulran", "ros2_mcap", "semantic_kitti"),
         )
+
+    def test_convert_ros2_mcap_with_custom_topic_names(self):
+        class CdrWriter:
+            def __init__(self):
+                self.data = bytearray(b"\x00\x01\x00\x00")
+
+            def align(self, size):
+                relative = len(self.data) - 4
+                self.data.extend(b"\x00" * ((-relative) % size))
+
+            def pack(self, code, value, alignment=None):
+                self.align(alignment or struct.calcsize(code))
+                self.data.extend(struct.pack("<" + code, value))
+
+            def values(self, code, values, alignment=None):
+                self.align(alignment or struct.calcsize(code))
+                self.data.extend(struct.pack("<{}{}".format(len(values), code), *values))
+
+            def string(self, value):
+                encoded = value.encode() + b"\x00"
+                self.pack("I", len(encoded), 4)
+                self.data.extend(encoded)
+
+            def header(self, stamp, frame_id):
+                self.pack("i", stamp // 1_000_000_000, 4)
+                self.pack("I", stamp % 1_000_000_000, 4)
+                self.string(frame_id)
+
+        def imu_payload(stamp):
+            writer = CdrWriter()
+            writer.header(stamp, "livox_frame")
+            writer.values("d", (0.0, 0.0, 0.0, 1.0), 8)
+            writer.values("d", (0.0,) * 9, 8)
+            writer.values("d", (1.0, 2.0, 3.0), 8)
+            writer.values("d", (0.0,) * 9, 8)
+            writer.values("d", (4.0, 5.0, 6.0), 8)
+            writer.values("d", (0.0,) * 9, 8)
+            return bytes(writer.data)
+
+        def gps_payload(stamp):
+            writer = CdrWriter()
+            writer.header(stamp, "gps")
+            writer.pack("b", 2, 1)
+            writer.pack("H", 1, 2)
+            writer.pack("d", 36.0, 8)
+            writer.pack("d", 127.0, 8)
+            writer.pack("d", 42.0, 8)
+            writer.values("d", (0.1,) * 9, 8)
+            writer.pack("B", 1, 1)
+            return bytes(writer.data)
+
+        def lidar_payload(stamp):
+            writer = CdrWriter()
+            writer.header(stamp, "livox_frame")
+            writer.pack("Q", stamp, 8)
+            writer.pack("I", 2, 4)
+            writer.pack("B", 192, 1)
+            writer.values("B", (0, 0, 0), 1)
+            writer.pack("I", 2, 4)
+            for index, values in enumerate(
+                (
+                    (0, 1.0, 2.0, 3.0, 4, 5, 6),
+                    (100, 7.0, 8.0, 9.0, 10, 11, 12),
+                )
+            ):
+                if index:
+                    writer.align(4)
+                offset_time, x, y, z, reflectivity, tag, line = values
+                writer.pack("I", offset_time, 4)
+                writer.pack("f", x, 4)
+                writer.pack("f", y, 4)
+                writer.pack("f", z, 4)
+                writer.pack("B", reflectivity, 1)
+                writer.pack("B", tag, 1)
+                writer.pack("B", line, 1)
+            return bytes(writer.data)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "raw" / "test_bag"
+            source.mkdir(parents=True)
+            bag_path = source / "test.mcap"
+            stamp = 1_800_000_000_123_456_789
+            with bag_path.open("wb") as handle:
+                writer = Writer(handle, compression=CompressionType.NONE)
+                writer.start(profile="ros2")
+                messages = (
+                    (
+                        "/sensors/lidar",
+                        "livox_ros_driver2/msg/CustomMsg",
+                        lidar_payload(stamp),
+                    ),
+                    ("/sensors/imu", "sensor_msgs/msg/Imu", imu_payload(stamp + 1)),
+                    (
+                        "/sensors/gnss/fix",
+                        "sensor_msgs/msg/NavSatFix",
+                        gps_payload(stamp + 2),
+                    ),
+                )
+                for index, (topic, schema_name, payload) in enumerate(messages):
+                    schema_id = writer.register_schema(schema_name, "ros2msg", b"test")
+                    channel_id = writer.register_channel(topic, "cdr", schema_id)
+                    writer.add_message(
+                        channel_id,
+                        log_time=stamp + index,
+                        publish_time=stamp + index,
+                        data=payload,
+                    )
+                writer.finish()
+            metadata = {
+                "rosbag2_bagfile_information": {
+                    "storage_identifier": "mcap",
+                    "message_count": 3,
+                    "relative_file_paths": ["test.mcap"],
+                    "topics_with_message_count": [
+                        {
+                            "topic_metadata": {"name": topic, "type": schema_name},
+                            "message_count": 1,
+                        }
+                        for topic, schema_name, _ in messages
+                    ],
+                }
+            }
+            (source / "metadata.yaml").write_text(yaml.safe_dump(metadata))
+
+            result = convert_dataset("ros2_mcap", source, root / "converted")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["events"], 3)
+            self.assertEqual(result["sensor_event_counts"], {"livox": 1, "imu": 1, "gps": 1})
+            dataset = __import__("dataloader").Dataset(result["sequence_dir"])
+            points = dataset.lidar().structured()
+            manifest = yaml.safe_load(result["manifest_path"].read_text())
+            frame_metadata = result["sequence_dir"] / manifest["sensors"]["livox"]["frame_metadata"]
+            self.assertEqual(
+                frame_metadata.read_text().strip(),
+                "{},192,2,livox_frame".format(stamp),
+            )
+            self.assertEqual(len(points), 2)
+            self.assertEqual(tuple(points.dtype.names), ("x", "y", "z", "reflectivity", "tag", "line", "offset_time"))
+            self.assertEqual(int(points[1]["offset_time"]), 100)
+            self.assertAlmostEqual(float(points[1]["x"]), 7.0)
 
     def test_convert_minimal_mulran_sequence(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

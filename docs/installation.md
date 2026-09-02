@@ -35,6 +35,7 @@ Verify the command-line entry points:
 dataloader-convert --help
 dataloader-convert-many --help
 dataloader-info --help
+dataloader-mcap-bags --help
 dataloader-validate --help
 ```
 
@@ -64,6 +65,7 @@ mkdir -p ~/catkin_ws/src
 cd ~/catkin_ws/src
 git clone https://github.com/kimdaebeom/dataloader.git
 cd ..
+rosdep install --from-paths src --ignore-src -r -y
 catkin_make
 source devel/setup.bash
 ```
@@ -109,18 +111,45 @@ The package uses the sourced `ROS_VERSION` to select catkin or ament from the sa
 
 </details>
 
-<a id="optional-playback-messages"></a>
+<a id="livox-playback-dependencies"></a>
 <details>
-<summary><strong>Optional playback messages</strong></summary>
+<summary><strong>Livox playback dependencies</strong></summary>
 
 <br>
 
-Most sensors use standard messages from `sensor_msgs` and `geometry_msgs`. HeLiPR has two optional publishers:
+Do not reuse packages from another local workspace. From a clean checkout,
+source ROS and run the bundled installer instead:
 
-- `livox_avia`: `livox_ros_driver` on ROS 1 or `livox_ros_driver2` on ROS 2
+```bash
+# Run inside <workspace>/src/dataloader
+./scripts/install_livox_ros_dependencies.sh
+source ../../devel/setup.bash   # ROS 1
+# source ../../install/setup.bash  # ROS 2
+```
+
+The installer downloads the pinned official `livox_ros_driver2` 1.2.6 and
+Livox SDK2 v1.3.1 releases for ROS 1 or ROS 2. It installs SDK2 under the
+current workspace, explicitly builds against that workspace-local copy,
+resolves system dependencies with `rosdep`, and builds only the required ROS
+packages. It does not depend on another checkout or Livox SDK installation on
+the computer.
+
+The host needs Git, CMake, `rosdep`, and the normal build tool for the selected
+ROS distribution (`catkin_make` or `colcon`).
+
+Use `--workspace PATH` when the workspace cannot be inferred, or `--no-build`
+to download and prepare the dependencies without compiling them.
+
+ROS 2 raw MCAP playback additionally uses `rosbag2_storage_mcap`; it is declared
+as a ROS dependency and installed by `rosdep`.
+
+Most other sensors use standard messages from `sensor_msgs` and
+`geometry_msgs`. HeLiPR also has an optional NovAtel publisher:
+
 - `inspva`: `novatel_gps_msgs`
 
-These packages are needed only when the corresponding sensor is enabled in the playback config. Source their workspace before launching the player.
+`novatel_gps_msgs` is needed only when the corresponding sensor is enabled in
+the playback config.
 
 </details>
 

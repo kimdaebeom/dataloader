@@ -12,7 +12,7 @@ ROOT = Path(__file__).parent
 
 setup_arguments = dict(
     name="autodataloader",
-    version="0.1.1",
+    version="0.2.0",
     description="Convert autonomous-driving datasets into a unified, timestamped layout.",
     long_description=(ROOT / "README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
@@ -45,6 +45,7 @@ setup_arguments = dict(
     package_dir={"": "src"},
     packages=find_packages("src"),
     install_requires=[
+        "mcap>=1.3,<2",
         "numpy>=1.20",
         "PyYAML>=5.4",
     ],
@@ -60,6 +61,7 @@ if setup.__module__ == "setuptools":
             "dataloader-convert=dataloader.converter:main",
             "dataloader-convert-many=dataloader.batch:main",
             "dataloader-info=dataloader.info:main",
+            "dataloader-mcap-bags=dataloader.mcap_batch:main",
             "dataloader-validate=dataloader.validation:main",
         ],
     }

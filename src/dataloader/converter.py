@@ -160,6 +160,7 @@ def _convert_dataset_impl(
             )
         )
     adapter = get_converter(dataset)
+    adapter.validate_options(link_mode, start_lidar_frame, end_lidar_frame)
     definition = adapter.definition
     source = Path(source).expanduser().resolve()
     if sequence is None:
@@ -208,7 +209,11 @@ def _convert_dataset_impl(
     sequence_dir.mkdir(parents=True, exist_ok=True)
 
     _log(verbose, "[2/6] read source timeline")
-    source_rows = adapter.read_timeline(source)
+    source_rows = adapter.materialize_timeline(
+        source,
+        sequence_dir,
+        verbose=verbose,
+    )
     raw_event_count = len(source_rows)
     if raw_event_count == 0:
         raise ValueError("source timeline contains no supported events")
@@ -243,7 +248,9 @@ def _convert_dataset_impl(
     for index, row in enumerate(source_rows, start=1):
         sensor = row["sensor"]
         spec = definition["sensors"][sensor]
-        if "raw_file" in spec:
+        if row.get("source_path") is not None:
+            src = Path(row["source_path"])
+        elif "raw_file" in spec:
             src = source / spec["raw_file"]
             if not src.is_file():
                 missing_files.append(str(src))
@@ -333,6 +340,7 @@ def _convert_dataset_impl(
                 "topic",
                 "mag_topic",
                 "frame_id",
+                "frame_metadata",
             }
         }
         if link_mode == "reference" and "raw_file" in spec:
@@ -410,7 +418,8 @@ def convert_dataset(
                 link_mode, ", ".join(LINK_MODES)
             )
         )
-    get_converter(dataset)
+    adapter = get_converter(dataset)
+    adapter.validate_options(link_mode, start_lidar_frame, end_lidar_frame)
     source = Path(source).expanduser().resolve()
     if sequence is None:
         sequence = source.name

@@ -5,6 +5,7 @@ from dataloader.common import validate_path_component
 from .base import BaseConverter
 from .helipr import HeLiPRConverter
 from .mulran import MulRanConverter
+from .ros2_mcap import Ros2McapConverter
 from .semantic_kitti import SemanticKittiConverter
 
 _CONVERTERS = {}
@@ -26,6 +27,7 @@ def register_converter(converter, replace=False):
 for _converter in (
     HeLiPRConverter(),
     MulRanConverter(),
+    Ros2McapConverter(),
     SemanticKittiConverter(),
 ):
     register_converter(_converter)
