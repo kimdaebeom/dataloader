@@ -585,4 +585,3 @@ class MessagePreparer:
             status = status.split(":", 1)[1].strip()
         msg.status = int(status)
         return msg
-
