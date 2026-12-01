@@ -1,22 +1,27 @@
 import atexit
 import csv
+import gc
+import json
+import math
+import tempfile
 import os
 import re
+import queue
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 import select
 import signal
 import shutil
-import struct
 import subprocess
 import sys
 import termios
 import threading
 import time
 import tty
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import Counter
 from pathlib import Path
 
-import cv2
 import numpy as np
 import yaml
 from geometry_msgs.msg import PoseStamped
@@ -27,26 +32,12 @@ from sensor_msgs.msg import (
     MagneticField,
     NavSatFix,
     PointCloud2,
-    PointField,
 )
 
-try:
-    from novatel_gps_msgs.msg import Inspva
-except Exception:
-    Inspva = None
-
-try:
-    from livox_ros_driver.msg import CustomMsg, CustomPoint
-except Exception:
-    try:
-        from livox_ros_driver2.msg import CustomMsg, CustomPoint
-    except Exception:
-        CustomMsg = None
-        CustomPoint = None
-
 from dataloader.common import resolve_sequence_dir
-from dataloader.lidar import AEVA_INTENSITY_THRESHOLD_NS, read_structured_points
-from dataloader.pose_utils import matrix_to_quat, quat_to_matrix, timestamp_to_ns
+from dataloader.metadata import load_frame_metadata as _load_frame_metadata, load_pointcloud_metadata
+from dataloader.playback_clock import PlaybackClock
+from dataloader.playback_buffer import ExecutorReadAhead, ReadAhead
 from dataloader.playback_selection import (
     PlaybackInput,
     build_ros2_bag_play_command,
@@ -55,19 +46,15 @@ from dataloader.playback_selection import (
 )
 from dataloader.ros_compat import ros as rospy
 from dataloader.ros_compat import stamp_from_ns
-
-POINT_FIELD_TYPES = {
-    "float32": PointField.FLOAT32,
-    "uint32": PointField.UINT32,
-    "uint16": PointField.UINT16,
-    "int32": PointField.INT32,
-    "uint8": PointField.UINT8,
-}
-
-
-def _stamp_from_ns(timestamp_ns):
-    return stamp_from_ns(timestamp_ns)
-
+from dataloader.playback_messages import (
+    CSV_FORMATS,
+    POINTCLOUD_READERS,
+    CustomMsg,
+    Inspva,
+    MessagePreparer,
+    _load_matrix_txt,
+    _load_tum_poses,
+)
 
 def _read_timeline(path):
     events = []
@@ -81,290 +68,49 @@ def _read_timeline(path):
                     "relative_path": row["relative_path"],
                 }
             )
+    previous = None
+    for event in events:
+        stamp = event["timestamp_ns"]
+        if stamp < 0 or not event["sensor"] or not event["relative_path"]:
+            raise ValueError("invalid timeline event: {}".format(event))
+        if previous is not None and stamp < previous:
+            raise ValueError("timeline timestamps go backwards; validate the converted dataset")
+        previous = stamp
     events.sort(key=lambda event: (event["timestamp_ns"], event["sensor"]))
     return events
 
 
 def _load_csv_rows(path):
+    """Read an unambiguous timestamp index; never silently replace measurements."""
     rows = {}
-    if not path.is_file():
-        return rows
     with path.open("r", newline="") as handle:
-        reader = csv.reader(handle)
-        for raw in reader:
+        for line_number, raw in enumerate(csv.reader(handle), 1):
             if not raw:
                 continue
-            try:
-                rows[int(raw[0])] = raw
-            except ValueError:
+            if not rows and raw[0].strip().lower() in ("timestamp", "timestamp_ns", "time"):
                 continue
+            try:
+                stamp = int(raw[0])
+            except ValueError as exc:
+                raise ValueError("{}:{} invalid integer timestamp".format(path, line_number)) from exc
+            if stamp < 0:
+                raise ValueError("{}:{} negative timestamp".format(path, line_number))
+            if stamp in rows:
+                raise ValueError("{}:{} duplicate CSV timestamp {}".format(path, line_number, stamp))
+            rows[stamp] = tuple(raw)
     return rows
 
 
-def _field(name, offset, datatype):
-    return PointField(name=name, offset=offset, datatype=POINT_FIELD_TYPES[datatype], count=1)
+_worker_preparer = None
 
 
-def _quat_to_matrix(qx, qy, qz, qw):
-    return quat_to_matrix(qx, qy, qz, qw)
+def _initialize_preparation_worker(preparer):
+    global _worker_preparer
+    _worker_preparer = preparer
 
 
-def _matrix_to_quat(matrix):
-    return matrix_to_quat(matrix)
-
-
-def _load_tum_poses(path):
-    poses = []
-    with Path(path).expanduser().open("r") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.replace(",", " ").split()
-            if len(parts) < 8:
-                continue
-            stamp_ns = timestamp_to_ns(parts[0])
-            tx, ty, tz = (float(value) for value in parts[1:4])
-            qx, qy, qz, qw = (float(value) for value in parts[4:8])
-            transform = np.eye(4, dtype=np.float64)
-            transform[:3, :3] = _quat_to_matrix(qx, qy, qz, qw)
-            transform[:3, 3] = [tx, ty, tz]
-            poses.append((stamp_ns, transform))
-    poses.sort(key=lambda item: item[0])
-    return poses
-
-
-def _load_matrix_txt(path):
-    values = []
-    with Path(path).expanduser().open("r") as handle:
-        for line in handle:
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            values.extend(float(value) for value in line.replace(",", " ").split())
-    if len(values) != 16:
-        raise ValueError("4x4 matrix file must contain 16 numbers: {}".format(path))
-    return np.array(values, dtype=np.float64).reshape((4, 4))
-
-
-def _transform_pointcloud2(msg, transform):
-    if msg.width * msg.height == 0:
-        return msg
-    if msg.is_bigendian:
-        raise ValueError("big-endian PointCloud2 transform is not supported")
-    offsets = {field.name: field.offset for field in msg.fields}
-    if not {"x", "y", "z"} <= set(offsets):
-        raise ValueError("PointCloud2 has no x/y/z fields")
-    if offsets["x"] != 0 or offsets["y"] != 4 or offsets["z"] != 8:
-        raise ValueError("PointCloud2 x/y/z offsets are not supported")
-    data = bytearray(msg.data)
-    count = msg.width * msg.height
-    coords = np.ndarray(shape=(count, 3), dtype="<f4", buffer=data, strides=(msg.point_step, 4))
-    transformed = coords.astype(np.float64) @ transform[:3, :3].T + transform[:3, 3]
-    coords[:] = transformed.astype(np.float32)
-    msg.data = bytes(data)
-    return msg
-
-
-def _transform_livox_msg(msg, transform):
-    rotation = transform[:3, :3]
-    translation = transform[:3, 3]
-    for point in msg.points:
-        xyz = rotation @ np.array([point.x, point.y, point.z], dtype=np.float64) + translation
-        point.x = float(xyz[0])
-        point.y = float(xyz[1])
-        point.z = float(xyz[2])
-    return msg
-
-
-def _pose_stamped(timestamp_ns, transform, frame_id):
-    msg = PoseStamped()
-    msg.header.stamp = _stamp_from_ns(timestamp_ns)
-    msg.header.frame_id = frame_id
-    msg.pose.position.x = float(transform[0, 3])
-    msg.pose.position.y = float(transform[1, 3])
-    msg.pose.position.z = float(transform[2, 3])
-    qx, qy, qz, qw = _matrix_to_quat(transform)
-    msg.pose.orientation.x = float(qx)
-    msg.pose.orientation.y = float(qy)
-    msg.pose.orientation.z = float(qz)
-    msg.pose.orientation.w = float(qw)
-    return msg
-
-
-def _cloud_from_raw(path, timestamp_ns, frame_id, fields, point_step):
-    data = path.read_bytes()
-    if len(data) % point_step:
-        raise ValueError(
-            "{} size {} is not divisible by point step {}".format(
-                path, len(data), point_step
-            )
-        )
-    point_count = len(data) // point_step
-    msg = PointCloud2()
-    msg.header.stamp = _stamp_from_ns(timestamp_ns)
-    msg.header.frame_id = frame_id
-    msg.height = 1
-    msg.width = point_count
-    msg.fields = fields
-    msg.is_bigendian = False
-    msg.point_step = point_step
-    msg.row_step = point_step * point_count
-    msg.data = data
-    msg.is_dense = True
-    return msg
-
-
-def _mulran_ouster(path, timestamp_ns, frame_id):
-    raw = read_structured_points(path, "mulran_ouster", timestamp_ns)
-    point_count = len(raw)
-    cloud = np.empty(point_count, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("intensity", "<f4"), ("ring", "<i4")])
-    cloud["x"] = raw["x"]
-    cloud["y"] = raw["y"]
-    cloud["z"] = raw["z"]
-    cloud["intensity"] = raw["intensity"]
-    cloud["ring"] = (np.arange(point_count, dtype=np.int32) % 64) + 1
-    msg = PointCloud2()
-    msg.header.stamp = _stamp_from_ns(timestamp_ns)
-    msg.header.frame_id = frame_id
-    msg.height = 1
-    msg.width = point_count
-    msg.fields = [
-        _field("x", 0, "float32"),
-        _field("y", 4, "float32"),
-        _field("z", 8, "float32"),
-        _field("intensity", 12, "float32"),
-        _field("ring", 16, "int32"),
-    ]
-    msg.is_bigendian = False
-    msg.point_step = 20
-    msg.row_step = msg.point_step * point_count
-    msg.data = cloud.tobytes()
-    msg.is_dense = True
-    return msg
-
-
-def _semantic_kitti_velodyne(path, timestamp_ns, frame_id):
-    return _cloud_from_raw(
-        path,
-        timestamp_ns,
-        frame_id,
-        [
-            _field("x", 0, "float32"),
-            _field("y", 4, "float32"),
-            _field("z", 8, "float32"),
-            _field("intensity", 12, "float32"),
-        ],
-        16,
-    )
-
-
-def _helipr_livox_avia(path, timestamp_ns, frame_id, frame_metadata=None):
-    if CustomMsg is None or CustomPoint is None:
-        raise RuntimeError(
-            "livox_ros_driver2 (or a compatible Livox CustomMsg package) is "
-            "required to publish Livox data"
-        )
-    point_step = 19
-    data = path.read_bytes()
-    if len(data) % point_step:
-        raise ValueError(
-            "{} size {} is not divisible by point step {}".format(
-                path, len(data), point_step
-            )
-        )
-    msg = CustomMsg()
-    msg.header.stamp = _stamp_from_ns(timestamp_ns)
-    msg.header.frame_id = frame_id
-    msg.timebase = int(timestamp_ns)
-    if frame_metadata is not None:
-        msg.lidar_id = int(frame_metadata[1])
-    for offset in range(0, len(data) - point_step + 1, point_step):
-        x, y, z, reflectivity, tag, line, offset_time = struct.unpack_from("<fffBBBI", data, offset)
-        point = CustomPoint()
-        point.x = x
-        point.y = y
-        point.z = z
-        point.reflectivity = reflectivity
-        point.tag = tag
-        point.line = line
-        point.offset_time = offset_time
-        msg.points.append(point)
-    msg.point_num = len(msg.points)
-    if frame_metadata is not None and int(frame_metadata[2]) != msg.point_num:
-        raise ValueError(
-            "Livox frame metadata declares {} points, decoded {}".format(
-                frame_metadata[2],
-                msg.point_num,
-            )
-        )
-    return msg
-
-
-POINTCLOUD_READERS = {
-    "mulran_ouster": _mulran_ouster,
-    "semantic_kitti_velodyne": _semantic_kitti_velodyne,
-    "helipr_ouster": lambda path, stamp, frame: _cloud_from_raw(
-        path,
-        stamp,
-        frame,
-        [
-            _field("x", 0, "float32"),
-            _field("y", 4, "float32"),
-            _field("z", 8, "float32"),
-            _field("intensity", 12, "float32"),
-            _field("t", 16, "uint32"),
-            _field("reflectivity", 20, "uint16"),
-            _field("ring", 22, "uint16"),
-            _field("ambient", 24, "uint16"),
-        ],
-        26,
-    ),
-    "helipr_velodyne": lambda path, stamp, frame: _cloud_from_raw(
-        path,
-        stamp,
-        frame,
-        [
-            _field("x", 0, "float32"),
-            _field("y", 4, "float32"),
-            _field("z", 8, "float32"),
-            _field("intensity", 12, "float32"),
-            _field("ring", 16, "uint16"),
-            _field("time", 18, "float32"),
-        ],
-        22,
-    ),
-    "helipr_aeva": None,
-}
-
-
-def _helipr_aeva(path, timestamp_ns, frame_id):
-    has_intensity = timestamp_ns > AEVA_INTENSITY_THRESHOLD_NS
-    if has_intensity:
-        fields = [
-            _field("x", 0, "float32"),
-            _field("y", 4, "float32"),
-            _field("z", 8, "float32"),
-            _field("reflectivity", 12, "float32"),
-            _field("velocity", 16, "float32"),
-            _field("time_offset_ns", 20, "int32"),
-            _field("line_index", 24, "uint8"),
-            _field("intensity", 25, "float32"),
-        ]
-        return _cloud_from_raw(path, timestamp_ns, frame_id, fields, 29)
-    fields = [
-        _field("x", 0, "float32"),
-        _field("y", 4, "float32"),
-        _field("z", 8, "float32"),
-        _field("reflectivity", 12, "float32"),
-        _field("velocity", 16, "float32"),
-        _field("time_offset_ns", 20, "int32"),
-        _field("line_index", 24, "uint8"),
-    ]
-    return _cloud_from_raw(path, timestamp_ns, frame_id, fields, 25)
-
-
-POINTCLOUD_READERS["helipr_aeva"] = _helipr_aeva
+def _prepare_in_worker(event):
+    return _worker_preparer.prepare_event(event, serialize=True)
 
 
 class UnifiedDatasetPlayer:
@@ -385,7 +131,28 @@ class UnifiedDatasetPlayer:
             self.manifest = yaml.safe_load(handle)
         self.events = _read_timeline(self.sequence_dir / self.manifest["timeline"])
 
-        self.play_rate = float(rospy.get_param("~play_rate", 1.0))
+        self.error_policy = rospy.get_param("~error_policy", "stop")
+        if self.error_policy not in ("stop", "skip"):
+            raise ValueError("error_policy must be stop or skip")
+        self.playback_report_path = rospy.get_param("~playback_report_path", "")
+        self.wait_acked_timeout_sec = float(rospy.get_param("~wait_acked_timeout_sec", -1.0))
+        if not math.isfinite(self.wait_acked_timeout_sec) or (self.wait_acked_timeout_sec < 0 and self.wait_acked_timeout_sec != -1):
+            raise ValueError("wait_acked_timeout_sec must be -1 (disabled) or nonnegative")
+        if self.wait_acked_timeout_sec >= 0 and os.environ.get("ROS_VERSION") != "2":
+            raise ValueError("DDS acknowledgment waiting requires ROS 2")
+        self.play_rate = PlaybackClock.validate_rate(rospy.get_param("~play_rate", 1.0))
+        # ROS 1 still transports Python message objects between processes; the
+        # measured IPC cost can exceed synchronous preparation. Keep its default.
+        default_read_ahead = 100 if os.environ.get("ROS_VERSION") == "2" else 0
+        self.read_ahead_queue_size = int(rospy.get_param("~read_ahead_queue_size", default_read_ahead))
+        self.read_ahead_worker = rospy.get_param("~read_ahead_worker", "process")
+        self.read_ahead_workers = int(rospy.get_param("~read_ahead_workers", 1))
+        if self.read_ahead_workers < 1:
+            raise ValueError("read_ahead_workers must be positive")
+        if self.read_ahead_worker not in ("thread", "process"):
+            raise ValueError("read_ahead_worker must be thread or process")
+        if self.read_ahead_queue_size < 0:
+            raise ValueError("read_ahead_queue_size must be nonnegative")
         self.loop = bool(rospy.get_param("~loop", False))
         self.primary_lidar = rospy.get_param("~primary_lidar", self.manifest.get("primary_lidar", "ouster"))
         self.start_lidar_frame = int(rospy.get_param("~start_lidar_frame", 0))
@@ -409,6 +176,7 @@ class UnifiedDatasetPlayer:
         self.keyboard_close_fd = False
         self.keyboard_attr = None
         self._control_lock = threading.RLock()
+        self._playback_clock = None
         self._playback_thread = None
         self.stop_requested = False
         self.playback_state = "ready"
@@ -424,10 +192,15 @@ class UnifiedDatasetPlayer:
 
         self.csv_cache = {}
         self.frame_metadata_cache = {}
+        self.cloud_schema_cache = {}
+        self.cloud_frame_cache = {}
         self.publishers = {}
         self.clock_pub = None
         self.play_event_counts = {}
         self.published_counts = Counter()
+        self.total_published_counts = Counter()
+        self.failed_counts = Counter()
+        self.first_failure = None
         self.selected_lidar_stamps = []
         self.total_lidar_frames = 0
         self.range_start_index = 0
@@ -452,7 +225,7 @@ class UnifiedDatasetPlayer:
             if self._playback_thread is not None and self._playback_thread.is_alive():
                 if self.stop_requested or self.playback_state == "completed":
                     return
-                self.paused = False
+                self._set_paused(False)
                 self.playback_state = "playing"
                 return
             self.stop_requested = False
@@ -483,7 +256,7 @@ class UnifiedDatasetPlayer:
         """Pause playback without losing the current event position."""
         with self._control_lock:
             if self.playback_state == "playing":
-                self.paused = True
+                self._set_paused(True)
                 self.playback_state = "paused"
 
     def toggle(self):
@@ -508,11 +281,19 @@ class UnifiedDatasetPlayer:
         self.stop()
         rospy.signal_shutdown("playback window closed")
 
+    def _set_paused(self, paused):
+        # Called under _control_lock by both terminal and dashboard controls.
+        clock = self._playback_clock
+        if clock is not None:
+            clock.set_paused(paused)
+        self.paused = paused
+
     def set_rate(self, value):
-        value = float(value)
-        if value <= 0:
-            raise ValueError("playback rate must be greater than zero")
+        value = PlaybackClock.validate_rate(value)
         with self._control_lock:
+            clock = self._playback_clock
+            if clock is not None:
+                clock.set_rate(value)
             self.play_rate = value
 
     def set_loop(self, enabled):
@@ -544,7 +325,8 @@ class UnifiedDatasetPlayer:
                 "total_events": total,
                 "rate": self.play_rate,
                 "loop": self.loop,
-                "detail": sensors,
+                "detail": sensors + (" | failed events: {}".format(sum(self.failed_counts.values()))
+                                      if self.failed_counts else ""),
                 "error": self.playback_error,
             }
 
@@ -557,32 +339,42 @@ class UnifiedDatasetPlayer:
         self._open_keyboard()
 
     def _prepare_range(self):
+        """Keep all enabled events unless a frame boundary explicitly trims them."""
         lidar_events = [event for event in self.events if event["sensor"] == self.primary_lidar]
-        if not lidar_events:
-            raise RuntimeError("primary lidar '{}' has no frames".format(self.primary_lidar))
         self.total_lidar_frames = len(lidar_events)
-        start_index = max(0, self.start_lidar_frame)
-        end_index = self.end_lidar_frame if self.end_lidar_frame >= 0 else len(lidar_events) - 1
-        end_index = min(end_index, len(lidar_events) - 1)
-        if start_index > end_index:
-            raise RuntimeError("invalid lidar frame range: {} > {}".format(start_index, end_index))
+        start_index = self.start_lidar_frame
+        end_index = self.end_lidar_frame
+        if start_index < 0 or end_index < -1:
+            raise ValueError("start_lidar_frame must be nonnegative; end_lidar_frame must be -1 or nonnegative")
+        if start_index > 0 or end_index >= 0:
+            if not lidar_events:
+                raise ValueError("primary lidar '{}' has no frames for range selection".format(self.primary_lidar))
+            if start_index >= len(lidar_events) or end_index >= len(lidar_events):
+                raise ValueError("lidar frame range exceeds {} available frames".format(len(lidar_events)))
+            if end_index >= 0 and start_index > end_index:
+                raise ValueError("start_lidar_frame must not exceed end_lidar_frame")
+
+        # Default boundaries are open: include recorded pre-roll and post-roll
+        # for every enabled sensor, without inferring scan durations or offsets.
+        lower = lidar_events[start_index]["timestamp_ns"] if start_index > 0 else None
+        upper = lidar_events[end_index]["timestamp_ns"] if end_index >= 0 else None
         self.range_start_index = start_index
-        self.range_end_index = end_index
-        selected_lidar_events = lidar_events[start_index : end_index + 1]
+        self.range_end_index = end_index if end_index >= 0 else len(lidar_events) - 1
+        selected_lidar_events = lidar_events[start_index : self.range_end_index + 1]
         selected_lidar_ids = {id(event) for event in selected_lidar_events}
         self.selected_lidar_stamps = [event["timestamp_ns"] for event in selected_lidar_events]
-        self.start_stamp = lidar_events[start_index]["timestamp_ns"]
-        self.end_stamp = lidar_events[end_index]["timestamp_ns"]
         enabled = {name for name in self.manifest.get("sensors", {}) if self._sensor_enabled(name)}
         self.play_events = [
-            event
-            for event in self.events
-            if event["sensor"] in enabled
-            and (
+            event for event in self.events
+            if event["sensor"] in enabled and (
                 id(event) in selected_lidar_ids
-                or (event["sensor"] != self.primary_lidar and self.start_stamp <= event["timestamp_ns"] <= self.end_stamp)
+                or (event["sensor"] != self.primary_lidar
+                    and (lower is None or event["timestamp_ns"] >= lower)
+                    and (upper is None or event["timestamp_ns"] <= upper))
             )
         ]
+        self.start_stamp = self.play_events[0]["timestamp_ns"] if self.play_events else 0
+        self.end_stamp = self.play_events[-1]["timestamp_ns"] if self.play_events else 0
         self.play_event_counts = dict(Counter(event["sensor"] for event in self.play_events))
 
     def _format_counts(self, counts):
@@ -739,9 +531,6 @@ class UnifiedDatasetPlayer:
     def _topic_for(self, sensor, spec):
         return self.topic_overrides.get(sensor, spec.get("topic", "/" + sensor))
 
-    def _frame_for(self, sensor, spec):
-        return self.frame_overrides.get(sensor, spec.get("frame_id", sensor))
-
     def _prepare_publishers(self):
         if bool(self.publish_flags.get("clock", True)):
             self.clock_pub = rospy.Publisher("/clock", Clock, queue_size=10)
@@ -754,6 +543,10 @@ class UnifiedDatasetPlayer:
             topic = self._topic_for(sensor, spec)
             kind = spec["kind"]
             if kind == "pointcloud":
+                if spec["format"] not in POINTCLOUD_READERS:
+                    raise ValueError("unsupported pointcloud format for {}: {}".format(sensor, spec["format"]))
+                self.publishers[sensor] = rospy.Publisher(topic, PointCloud2, queue_size=10)
+            elif kind == "pointcloud2" and spec["format"] == "native_ros_pointcloud2_payload":
                 self.publishers[sensor] = rospy.Publisher(topic, PointCloud2, queue_size=10)
             elif kind == "image":
                 self.publishers[sensor] = rospy.Publisher(topic, Image, queue_size=10)
@@ -778,15 +571,38 @@ class UnifiedDatasetPlayer:
                 if Inspva is None:
                     raise RuntimeError("novatel_gps_msgs is required to publish inspva")
                 self.publishers[sensor] = rospy.Publisher(topic, Inspva, queue_size=100)
+            else:
+                raise ValueError(
+                    "unsupported playback sensor {} (kind={}, format={})".format(
+                        sensor, kind, spec.get("format", ""),
+                    )
+                )
 
     def _prepare_csv_cache(self):
         for sensor, spec in self.manifest.get("sensors", {}).items():
-            if spec["kind"] == "csv" and self._sensor_enabled(sensor):
+            if self._sensor_enabled(sensor) and (
+                spec["kind"] == "csv" or spec.get("format") in CSV_FORMATS
+            ):
                 self.csv_cache[sensor] = _load_csv_rows(self.sequence_dir / spec["out_file"])
             frame_metadata = spec.get("frame_metadata")
-            if frame_metadata and self._sensor_enabled(sensor):
-                self.frame_metadata_cache[sensor] = _load_csv_rows(
-                    self.sequence_dir / frame_metadata
+            if spec.get("format") == "native_ros_pointcloud2_payload" and self._sensor_enabled(sensor):
+                if not frame_metadata:
+                    raise ValueError("native PointCloud2 requires frame_metadata")
+                schema_file = spec.get("schema_file")
+                if not schema_file and self.manifest.get("dataset") == "tpt_bench":
+                    schema_file = "tpt_extension.json"  # Recorded TPT extension format.
+                if not schema_file:
+                    raise ValueError("native PointCloud2 requires schema_file")
+                schemas = json.loads((self.sequence_dir / schema_file).read_text())["cloud_schemas"]
+                frames = load_pointcloud_metadata(self.sequence_dir / frame_metadata, sensor)
+                for row in frames.values():
+                    if row["schema_id"] not in schemas:
+                        raise ValueError("unknown PointCloud2 schema: " + row["schema_id"])
+                self.cloud_schema_cache[sensor] = schemas
+                self.cloud_frame_cache[sensor] = frames
+            elif frame_metadata and self._sensor_enabled(sensor):
+                self.frame_metadata_cache[sensor] = _load_frame_metadata(
+                    self.sequence_dir / frame_metadata, sensor
                 )
 
     def _prepare_transform(self):
@@ -825,49 +641,18 @@ class UnifiedDatasetPlayer:
             raise RuntimeError("transform.pose_source is '{}', but no matching pose is recorded in manifest".format(pose_source))
         return pose_file
 
-    def _nearest_pose(self, timestamp_ns):
-        if not self.pose_stamps:
-            return None
-        index = bisect_left(self.pose_stamps, timestamp_ns)
-        candidates = []
-        if index < len(self.pose_stamps):
-            candidates.append(index)
-        if index > 0:
-            candidates.append(index - 1)
-        best_index = min(candidates, key=lambda item: abs(self.pose_stamps[item] - timestamp_ns))
-        delta = abs(self.pose_stamps[best_index] - timestamp_ns)
-        tolerance = int(self.transform_config.get("pose_timestamp_tolerance_ns", 50000000))
-        if delta > tolerance:
-            return None
-        return self.pose_mats[best_index]
-
-    def _event_transform(self, timestamp_ns):
-        if not self.transform_enabled:
-            return None
-        pose = self._nearest_pose(timestamp_ns) if self.pose_stamps else np.eye(4, dtype=np.float64)
-        if pose is None:
-            return None
-        order = self.transform_config.get("static_transform_order", "after_pose")
-        if order == "before_pose":
-            return pose @ self.static_transform
-        return self.static_transform @ pose
-
-    def _output_frame_for(self, sensor, spec):
-        if self.transform_enabled and bool(self.transform_config.get("apply_to_pointcloud", True)):
-            return self.transform_config.get("output_frame_id", self._frame_for(sensor, spec))
-        return self._frame_for(sensor, spec)
-
-    def _maybe_publish_pose(self, timestamp_ns, transform):
-        if self.pose_pub is None or transform is None:
-            return
-        frame_id = self.transform_config.get("output_frame_id", "map")
-        self.pose_pub.publish(_pose_stamped(timestamp_ns, transform, frame_id))
-
     def run(self):
+        self.total_published_counts = Counter()
+        self.failed_counts = Counter()
+        self.first_failure = None
+        self.completed_passes = 0
+        self.playback_error = ""
+        self.delivery_confirmation = "not requested"
         if not self.play_events:
             rospy.logwarn("no events selected for playback")
             with self._control_lock:
                 self.playback_state = "completed"
+            self._write_playback_report()
             return
         try:
             with self._control_lock:
@@ -877,49 +662,132 @@ class UnifiedDatasetPlayer:
                 self.current_event_stamp = self.start_stamp
             self.play_start_wall_time = time.monotonic()
             while not rospy.is_shutdown() and not self.stop_requested:
-                self.play_start_wall_time = time.monotonic()
-                self.last_progress_log_time = 0.0
-                self.last_progress_percent = -1.0
-                previous_stamp = None
-                for index, event in enumerate(self.play_events, start=1):
-                    if rospy.is_shutdown() or self.stop_requested:
-                        return
-                    self._wait_if_paused(index, event)
-                    if rospy.is_shutdown() or self.stop_requested:
-                        return
-                    if previous_stamp is not None:
-                        dataset_delay = (event["timestamp_ns"] - previous_stamp) * 1e-9
-                        if dataset_delay > 0:
-                            self._controlled_sleep(dataset_delay, index, event)
-                    self._wait_if_paused(index, event)
-                    if rospy.is_shutdown() or self.stop_requested:
-                        return
-                    self._publish_clock(event["timestamp_ns"])
-                    self._publish_event(event)
-                    with self._control_lock:
-                        self.current_event_index = index
-                        self.current_event_stamp = event["timestamp_ns"]
-                    self._maybe_log_progress(index, event)
-                    previous_stamp = event["timestamp_ns"]
+                self._play_once()
+                if rospy.is_shutdown() or self.stop_requested:
+                    return
+                self._wait_for_acknowledgments()
+                if rospy.is_shutdown() or self.stop_requested:
+                    return
+                self.completed_passes += 1
                 self._maybe_log_progress(len(self.play_events), self.play_events[-1], force=True)
                 self._term_newline()
-                self._term_line("{} published {}".format(self._color("playback completed:", "1;32"), self._format_counts(self.published_counts)))
+                outcome = "playback incomplete:" if self.failed_counts else "playback completed:"
+                self._term_line("{} published {}; failed events {}".format(
+                    outcome, self._format_counts(self.published_counts), self._format_counts(self.failed_counts)))
                 if not self.loop:
                     with self._control_lock:
-                        self.playback_state = "completed"
+                        self.playback_state = "incomplete" if self.failed_counts else "completed"
                     return
                 self._term_line(self._color("loop enabled: restarting playback", "1;33"))
                 self.published_counts.clear()
                 with self._control_lock:
                     self.current_event_index = 0
                     self.current_event_stamp = self.start_stamp
+        except Exception as exc:
+            self.report_error(str(exc))
+            raise
         finally:
             with self._control_lock:
-                if self.stop_requested and not rospy.is_shutdown():
+                if (self.stop_requested or rospy.is_shutdown()) and self.playback_state != "error":
                     self.playback_state = "stopped"
                     self.current_event_index = 0
                     self.current_event_stamp = self.start_stamp
             self._restore_keyboard()
+            self._write_playback_report()
+
+    def _preparation_state(self):
+        # Spawn receives decoding inputs only, never ROS entities or control locks.
+        return MessagePreparer(
+            sequence_dir=self.sequence_dir,
+            manifest=self.manifest,
+            frame_overrides=self.frame_overrides,
+            transform_enabled=self.transform_enabled,
+            transform_config=self.transform_config,
+            csv_cache=self.csv_cache,
+            frame_metadata_cache=self.frame_metadata_cache,
+            cloud_schema_cache=self.cloud_schema_cache,
+            cloud_frame_cache=self.cloud_frame_cache,
+            pose_stamps=self.pose_stamps,
+            pose_mats=self.pose_mats,
+            static_transform=self.static_transform,
+            enabled_sensors=tuple(self.publishers),
+            prepare_pose=self.pose_pub is not None,
+        )
+
+    def _play_once(self):
+        buffer = None
+        executor = None
+        with self._control_lock:
+            self._playback_clock = None
+        try:
+            capacity = self.read_ahead_queue_size
+            if capacity:
+                prepare = lambda event: self._prepare_event(event, serialize=True)
+                if self.read_ahead_worker == "process":
+                    executor = ProcessPoolExecutor(
+                        max_workers=self.read_ahead_workers,
+                        mp_context=multiprocessing.get_context("spawn"),
+                        initializer=_initialize_preparation_worker,
+                        initargs=(self._preparation_state(),),
+                    )
+                    buffer = ExecutorReadAhead(
+                        self.play_events, _prepare_in_worker, capacity, executor,
+                    ).start()
+                else:
+                    buffer = ReadAhead(self.play_events, prepare, capacity).start()
+                # Buffer before starting dataset time, including at every loop restart.
+                while not buffer.ready.wait(0.05):
+                    self._poll_keyboard()
+                    if rospy.is_shutdown() or self.stop_requested:
+                        return
+            # Finish startup collection before dataset time advances. In particular,
+            # immutable CSV rows no longer need to participate in cyclic GC.
+            # Do not disable or change the process-wide GC policy during playback.
+            gc.collect()
+            if rospy.is_shutdown() or self.stop_requested:
+                return
+            with self._control_lock:
+                self.play_start_wall_time = time.monotonic()
+                self._playback_clock = PlaybackClock(
+                    rate=self.play_rate, paused=self.paused, now=time.monotonic,
+                )
+            self.last_progress_log_time = 0.0
+            self.last_progress_percent = -1.0
+            for index, event in enumerate(self.play_events, start=1):
+                if rospy.is_shutdown() or self.stop_requested:
+                    return
+                prepared = None
+                if buffer is not None:
+                    while not rospy.is_shutdown() and not self.stop_requested:
+                        try:
+                            prepared = buffer.get()
+                            break
+                        except queue.Empty:
+                            self._poll_keyboard()
+                            rospy.logwarn_throttle(
+                                2.0, "read-ahead buffer empty; decoding cannot keep up with playback",
+                            )
+                    if rospy.is_shutdown() or self.stop_requested:
+                        return
+                self._wait_until_event(index, event)
+                if rospy.is_shutdown() or self.stop_requested:
+                    return
+                self._publish_clock(event["timestamp_ns"])
+                if buffer is None:
+                    self._publish_event(event)
+                else:
+                    self._publish_prepared(event, prepared)
+                with self._control_lock:
+                    self.current_event_index = index
+                    self.current_event_stamp = event["timestamp_ns"]
+                self._maybe_log_progress(index, event)
+        finally:
+            try:
+                if buffer is not None:
+                    buffer.close()
+            finally:
+                if executor is not None:
+                    executor.shutdown(wait=True)
 
     def _poll_keyboard(self):
         if self.keyboard_fd is None:
@@ -929,7 +797,7 @@ class UnifiedDatasetPlayer:
                 char = os.read(self.keyboard_fd, 1)
                 if char == b" ":
                     with self._control_lock:
-                        self.paused = not self.paused
+                        self._set_paused(not self.paused)
                         self.playback_state = "paused" if self.paused else "playing"
                     return
                 if char in (b"q", b"Q"):
@@ -970,28 +838,24 @@ class UnifiedDatasetPlayer:
             return 0.0
         return time.monotonic() - pause_start
 
-    def _controlled_sleep(self, dataset_delay, event_index, event):
-        remaining_dataset_time = dataset_delay
-        previous_wall_time = time.monotonic()
+    def _wait_until_event(self, event_index, event):
+        # Subtract integer ns before conversion to avoid epoch float precision loss.
+        target = (event["timestamp_ns"] - self.play_events[0]["timestamp_ns"]) * 1e-9
         while not rospy.is_shutdown() and not self.stop_requested:
-            self._poll_keyboard()
-            paused_duration = self._wait_if_paused(event_index, event)
-            now = time.monotonic()
-            if paused_duration > 0:
-                previous_wall_time = now
-                continue
-            if self.paused:
-                previous_wall_time = now
-                continue
+            self._wait_if_paused(event_index, event)
             with self._control_lock:
-                rate = max(self.play_rate, 1e-9)
-            remaining_dataset_time -= (now - previous_wall_time) * rate
-            previous_wall_time = now
-            if remaining_dataset_time <= 0:
+                if self.paused:
+                    continue
+                delay = self._playback_clock.delay_until(target, allow_negative=True)
+            if delay <= 0:
+                if delay < -0.1:
+                    rospy.logwarn_throttle(
+                        2.0, "playback is over 100 ms behind schedule; reduce playback rate or system load",
+                    )
                 return
-            # Playback pacing must use wall time because this player advances
-            # simulated time only when it publishes the next dataset event.
-            time.sleep(min(0.05, remaining_dataset_time / rate))
+            # Use monotonic wall time: this process itself advances /clock.
+            # Bound the wait so stop, pause, and rate changes remain responsive.
+            time.sleep(min(0.05, delay))
 
     def _maybe_log_progress(self, event_index, event, force=False):
         total_events = len(self.play_events)
@@ -1036,197 +900,87 @@ class UnifiedDatasetPlayer:
         if self.clock_pub is None:
             return
         msg = Clock()
-        msg.clock = _stamp_from_ns(timestamp_ns)
+        msg.clock = stamp_from_ns(timestamp_ns)
         self.clock_pub.publish(msg)
 
-    def _publish_event(self, event):
-        sensor = event["sensor"]
-        spec = self.manifest["sensors"][sensor]
-        path = self.sequence_dir / event["relative_path"]
+    def _prepare_event(self, event, serialize=False):
+        return self._preparation_state().prepare_event(event, serialize=serialize)
+
+    def _publish_prepared(self, event, prepared):
+        messages, warnings, error = prepared
+        if error is not None:
+            self._record_failure(event, error)
+            return
+        for warning in warnings:
+            rospy.logwarn_throttle(2.0, *warning)
         try:
-            if spec["kind"] == "pointcloud":
-                reader = POINTCLOUD_READERS[spec["format"]]
-                transform = self._event_transform(event["timestamp_ns"])
-                msg = reader(path, event["timestamp_ns"], self._frame_for(sensor, spec))
-                if transform is not None and bool(self.transform_config.get("apply_to_pointcloud", True)):
-                    msg = _transform_pointcloud2(msg, transform)
-                    msg.header.frame_id = self.transform_config.get("output_frame_id", msg.header.frame_id)
-                if transform is not None:
-                    self._maybe_publish_pose(event["timestamp_ns"], transform)
-                elif self.transform_enabled:
-                    rospy.logwarn_throttle(2.0, "no pose matched at %d; publishing raw %s", event["timestamp_ns"], sensor)
-                self.publishers[sensor].publish(msg)
-                self.published_counts[sensor] += 1
-            elif spec["kind"] == "image":
-                self.publishers[sensor].publish(self._load_image(path, event["timestamp_ns"], self._frame_for(sensor, spec)))
-                self.published_counts[sensor] += 1
-            elif spec["kind"] == "livox_custom":
-                transform = self._event_transform(event["timestamp_ns"])
-                msg = _helipr_livox_avia(
-                    path,
-                    event["timestamp_ns"],
-                    self._frame_for(sensor, spec),
-                    self.frame_metadata_cache.get(sensor, {}).get(
-                        event["timestamp_ns"]
-                    ),
-                )
-                if transform is not None and bool(self.transform_config.get("apply_to_pointcloud", True)):
-                    msg = _transform_livox_msg(msg, transform)
-                    msg.header.frame_id = self.transform_config.get("output_frame_id", msg.header.frame_id)
-                if transform is not None:
-                    self._maybe_publish_pose(event["timestamp_ns"], transform)
-                elif self.transform_enabled:
-                    rospy.logwarn_throttle(2.0, "no pose matched at %d; publishing raw %s", event["timestamp_ns"], sensor)
-                self.publishers[sensor].publish(msg)
-                self.published_counts[sensor] += 1
-            elif spec["format"] == "mulran_gps":
-                msg = self._gps_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
-                if msg:
-                    self.publishers[sensor].publish(msg)
-                    self.published_counts[sensor] += 1
-            elif spec["format"] == "ros_navsatfix":
-                msg = self._ros_navsatfix_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
-                if msg:
-                    self.publishers[sensor].publish(msg)
-                    self.published_counts[sensor] += 1
-            elif spec["format"] == "xsens_imu":
-                imu_msg, mag_msg = self._imu_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
-                if imu_msg:
-                    self.publishers[sensor].publish(imu_msg)
-                    self.published_counts[sensor] += 1
-                if mag_msg and "imu_mag" in self.publishers:
-                    self.publishers["imu_mag"].publish(mag_msg)
-                    self.published_counts["imu_mag"] += 1
-            elif spec["format"] == "ros_imu":
-                msg = self._ros_imu_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
-                if msg:
-                    self.publishers[sensor].publish(msg)
-                    self.published_counts[sensor] += 1
-            elif spec["format"] == "novatel_inspva":
-                msg = self._inspva_msg(event["timestamp_ns"], self.csv_cache[sensor].get(event["timestamp_ns"]), self._frame_for(sensor, spec))
-                if msg:
-                    self.publishers[sensor].publish(msg)
-                    self.published_counts[sensor] += 1
+            for key, message in messages:
+                publisher = self.pose_pub if key is None else self.publishers[key]
+                publisher.publish(message)
+                if key is not None:
+                    self.published_counts[key] += 1
+                    self.total_published_counts[key] += 1
         except Exception as exc:
-            rospy.logwarn_throttle(2.0, "failed to publish %s at %d: %s", sensor, event["timestamp_ns"], exc)
+            self._record_failure(event, "failed to publish {} at {}: {}".format(
+                event["sensor"], event["timestamp_ns"], exc))
 
-    def _load_image(self, path, timestamp_ns, frame_id):
-        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if image is None:
-            raise FileNotFoundError(str(path))
-        msg = Image()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.height, msg.width = image.shape[:2]
-        msg.encoding = "mono8"
-        msg.is_bigendian = False
-        msg.step = msg.width
-        msg.data = image.tobytes()
-        return msg
+    def _record_failure(self, event, message):
+        self.failed_counts[event["sensor"]] += 1
+        if self.first_failure is None:
+            self.first_failure = {"sensor": event["sensor"], "timestamp_ns": event["timestamp_ns"],
+                                  "path": event.get("relative_path", ""), "message": message}
+        if self.error_policy == "stop":
+            raise RuntimeError(message)
+        rospy.logwarn_throttle(2.0, "%s", message)
 
-    def _gps_msg(self, timestamp_ns, row, frame_id):
-        if row is None or len(row) < 13:
-            return None
-        msg = NavSatFix()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.latitude = float(row[1])
-        msg.longitude = float(row[2])
-        msg.altitude = float(row[3])
-        for index in range(9):
-            msg.position_covariance[index] = float(row[4 + index])
-        return msg
+    def _write_playback_report(self):
+        path = self.playback_report_path
+        if not path:
+            return
+        path = Path(path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        report = {
+            "sequence_dir": str(self.sequence_dir), "state": self.playback_state,
+            "error_policy": self.error_policy,
+            "expected_per_pass": dict(Counter(e["sensor"] for e in self.play_events)),
+            "completed_passes": self.completed_passes,
+            "published": dict(self.total_published_counts), "failed_events": dict(self.failed_counts),
+            "first_failure": self.first_failure, "error": self.playback_error,
+            "timestamps_modified": False,
+            "delivery_confirmation": self.delivery_confirmation,
+            "publication_counts_are_not_subscriber_receipt_counts": True,
+        }
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=str(path.parent), delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump(report, handle, indent=2)
+                handle.write("\n")
+            temporary.replace(path)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
 
-    def _ros_navsatfix_msg(self, timestamp_ns, row, frame_id):
-        if row is None or len(row) < 16:
-            return None
-        msg = NavSatFix()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.status.status = int(row[1])
-        msg.status.service = int(row[2])
-        msg.latitude = float(row[3])
-        msg.longitude = float(row[4])
-        msg.altitude = float(row[5])
-        for index in range(9):
-            msg.position_covariance[index] = float(row[6 + index])
-        msg.position_covariance_type = int(row[15])
-        return msg
+    def _wait_for_acknowledgments(self):
+        timeout = self.wait_acked_timeout_sec
+        if timeout < 0:
+            return
+        publishers = list(self.publishers.values())
+        publishers += [p for p in (self.clock_pub, self.pose_pub) if p is not None]
+        deadline = time.monotonic() + timeout
+        for publisher in publishers:
+            while not rospy.is_shutdown() and not self.stop_requested:
+                remaining = max(0.0, deadline - time.monotonic())
+                if publisher.wait_for_all_acked(min(0.05, remaining)):
+                    break
+                if remaining <= 0:
+                    raise RuntimeError("DDS acknowledgment timeout; delivery not confirmed")
+            if rospy.is_shutdown() or self.stop_requested:
+                return
+        self.delivery_confirmation = "matched reliable DDS readers acknowledged; not application processing"
 
-    def _imu_msg(self, timestamp_ns, row, frame_id):
-        if row is None or len(row) < 8:
-            return None, None
-        msg = Imu()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.orientation.x = float(row[1])
-        msg.orientation.y = float(row[2])
-        msg.orientation.z = float(row[3])
-        msg.orientation.w = float(row[4])
-        mag_msg = None
-        if len(row) >= 17:
-            msg.angular_velocity.x = float(row[8])
-            msg.angular_velocity.y = float(row[9])
-            msg.angular_velocity.z = float(row[10])
-            msg.linear_acceleration.x = float(row[11])
-            msg.linear_acceleration.y = float(row[12])
-            msg.linear_acceleration.z = float(row[13])
-            for offset in (0, 4, 8):
-                msg.orientation_covariance[offset] = 3.0
-                msg.angular_velocity_covariance[offset] = 3.0
-                msg.linear_acceleration_covariance[offset] = 3.0
-            mag_msg = MagneticField()
-            mag_msg.header.stamp = _stamp_from_ns(timestamp_ns)
-            mag_msg.header.frame_id = frame_id
-            mag_msg.magnetic_field.x = float(row[14])
-            mag_msg.magnetic_field.y = float(row[15])
-            mag_msg.magnetic_field.z = float(row[16])
-        return msg, mag_msg
-
-    def _ros_imu_msg(self, timestamp_ns, row, frame_id):
-        if row is None or len(row) < 38:
-            return None
-        msg = Imu()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.orientation.x = float(row[1])
-        msg.orientation.y = float(row[2])
-        msg.orientation.z = float(row[3])
-        msg.orientation.w = float(row[4])
-        for index in range(9):
-            msg.orientation_covariance[index] = float(row[5 + index])
-        msg.angular_velocity.x = float(row[14])
-        msg.angular_velocity.y = float(row[15])
-        msg.angular_velocity.z = float(row[16])
-        for index in range(9):
-            msg.angular_velocity_covariance[index] = float(row[17 + index])
-        msg.linear_acceleration.x = float(row[26])
-        msg.linear_acceleration.y = float(row[27])
-        msg.linear_acceleration.z = float(row[28])
-        for index in range(9):
-            msg.linear_acceleration_covariance[index] = float(row[29 + index])
-        return msg
-
-    def _inspva_msg(self, timestamp_ns, row, frame_id):
-        if row is None or len(row) < 11 or Inspva is None:
-            return None
-        msg = Inspva()
-        msg.header.stamp = _stamp_from_ns(timestamp_ns)
-        msg.header.frame_id = frame_id
-        msg.latitude = float(row[1])
-        msg.longitude = float(row[2])
-        msg.height = float(row[3])
-        msg.north_velocity = float(row[4])
-        msg.east_velocity = float(row[5])
-        msg.up_velocity = float(row[6])
-        msg.roll = float(row[7])
-        msg.pitch = float(row[8])
-        msg.azimuth = float(row[9])
-        status = row[10].strip()
-        if status.startswith("status:"):
-            status = status.split(":", 1)[1].strip()
-        msg.status = int(status)
-        return msg
+    def _publish_event(self, event):
+        self._publish_prepared(event, self._prepare_event(event))
 
 
 def _configured_playback_input():
@@ -1546,6 +1300,8 @@ def main():
                 player._playback_thread.join(timeout=1.0)
             player.enable_terminal_control()
     player.run()
+    if player.playback_state == "incomplete":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

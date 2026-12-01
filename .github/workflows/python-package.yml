@@ -33,3 +33,4 @@ jobs:
       - run: python -m build
       - run: python -m twine check dist/*
       - run: check-wheel-contents dist/*.whl
+      - run: python scripts/check_distributions.py

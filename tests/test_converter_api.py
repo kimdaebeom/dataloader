@@ -74,7 +74,7 @@ class ConverterApiTest(unittest.TestCase):
 
         def lidar_payload(stamp):
             writer = CdrWriter()
-            writer.header(stamp, "livox_frame")
+            writer.header(stamp - 123, "livox_frame")
             writer.pack("Q", stamp, 8)
             writer.pack("I", 2, 4)
             writer.pack("B", 192, 1)
@@ -154,10 +154,14 @@ class ConverterApiTest(unittest.TestCase):
             points = dataset.lidar().structured()
             manifest = yaml.safe_load(result["manifest_path"].read_text())
             frame_metadata = result["sequence_dir"] / manifest["sensors"]["livox"]["frame_metadata"]
-            self.assertEqual(
-                frame_metadata.read_text().strip(),
-                "{},192,2,livox_frame".format(stamp),
-            )
+            with frame_metadata.open() as handle:
+                records = list(csv.DictReader(handle))
+            record = next(row for row in records if row["sensor"] == "livox")
+            self.assertEqual(record["header_timestamp_ns"], str(stamp - 123))
+            self.assertEqual(record["timebase_ns"], str(stamp))
+            self.assertEqual(record["lidar_id"], "192")
+            self.assertEqual(len(records), 3)
+            self.assertEqual(manifest["sensors"]["imu"]["frame_metadata"], manifest["sensors"]["livox"]["frame_metadata"])
             self.assertEqual(len(points), 2)
             self.assertEqual(tuple(points.dtype.names), ("x", "y", "z", "reflectivity", "tag", "line", "offset_time"))
             self.assertEqual(int(points[1]["offset_time"]), 100)

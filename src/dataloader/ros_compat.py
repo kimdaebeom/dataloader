@@ -5,6 +5,7 @@ only by :mod:`dataloader.player`, after a ROS environment has been sourced.
 """
 
 import os
+from numbers import Integral
 import time
 
 
@@ -19,6 +20,10 @@ class _Ros2Publisher:
 
     def publish(self, message):
         self._publisher.publish(message)
+
+    def wait_for_all_acked(self, timeout_sec):
+        from rclpy.duration import Duration
+        return self._publisher.wait_for_all_acked(Duration(seconds=timeout_sec))
 
 
 class _Ros2Facade:
@@ -117,8 +122,14 @@ ros = _load_ros()
 def stamp_from_ns(timestamp_ns):
     """Create the current ROS version's message timestamp without float loss."""
 
+    if isinstance(timestamp_ns, bool) or not isinstance(timestamp_ns, Integral):
+        raise TypeError("timestamp_ns must be integer nanoseconds, not float seconds")
     timestamp_ns = int(timestamp_ns)
-    if os.environ.get("ROS_VERSION") == "1":
+    ros1 = os.environ.get("ROS_VERSION") == "1"
+    max_seconds = (1 << (32 if ros1 else 31)) - 1
+    if timestamp_ns < 0 or timestamp_ns // 1_000_000_000 > max_seconds:
+        raise ValueError("timestamp outside the ROS message time range")
+    if ros1:
         return ros.Time(
             secs=timestamp_ns // 1_000_000_000,
             nsecs=timestamp_ns % 1_000_000_000,

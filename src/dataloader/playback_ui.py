@@ -460,7 +460,7 @@ class PlaybackDashboard:
         state = snapshot.get("state", "ready")
         if self._rendered.get("state") != state:
             self.status_var.set(state.upper())
-            if state == "error":
+            if state in ("error", "incomplete"):
                 status_background, status_foreground = "#48202b", _DANGER
             elif state in ("playing", "completed"):
                 status_background, status_foreground = _ACCENT_DARK, _ACCENT

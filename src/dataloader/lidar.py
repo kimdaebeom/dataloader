@@ -158,3 +158,43 @@ def standard_points(points):
     result[:, 2] = points["z"]
     result[:, 3] = intensity
     return result
+
+
+def native_point_dtype(schema):
+    """Validate a recorded PointCloud2 layout without depending on ROS."""
+    for key in ("height", "width", "point_step", "row_step"):
+        if type(schema[key]) is not int or schema[key] < 0:
+            raise ValueError("invalid PointCloud2 " + key)
+    if schema["row_step"] < schema["width"] * schema["point_step"]:
+        raise ValueError("PointCloud2 row_step is smaller than its points")
+    if schema["width"] and not schema["point_step"]:
+        raise ValueError("PointCloud2 nonempty rows require point_step")
+    for key in ("is_bigendian", "is_dense"):
+        if type(schema[key]) is not bool:
+            raise ValueError("invalid PointCloud2 " + key)
+    types = {1:"i1", 2:"u1", 3:"i2", 4:"u2", 5:"i4", 6:"u4", 7:"f4", 8:"f8"}
+    names, formats, offsets = [], [], []
+    endian = ">" if schema["is_bigendian"] else "<"
+    for f in schema["fields"]:
+        if (not f["name"] or f["name"] in names or type(f["datatype"]) is not int
+                or f["datatype"] not in types or type(f["count"]) is not int
+                or f["count"] < 1 or type(f["offset"]) is not int or f["offset"] < 0):
+            raise ValueError("invalid PointCloud2 field")
+        dtype = np.dtype(endian + types[f["datatype"]])
+        if f["offset"] + f["count"] * dtype.itemsize > schema["point_step"]:
+            raise ValueError("PointCloud2 field exceeds point_step")
+        names.append(f["name"]);offsets.append(f["offset"])
+        formats.append(dtype if f["count"] == 1 else (dtype, (f["count"],)))
+    return np.dtype({"names":names, "formats":formats, "offsets":offsets, "itemsize":schema["point_step"]})
+
+
+def read_native_points(path, schema):
+    """Read fields from an organized, possibly padded/endian PointCloud2 payload."""
+    dtype = native_point_dtype(schema)
+    data = Path(path).read_bytes()
+    if len(data) != schema["height"] * schema["row_step"]:
+        raise ValueError("PointCloud2 payload size does not match schema")
+    if not schema["height"] or not schema["width"]:
+        return np.empty(0, dtype=dtype)
+    return np.ndarray((schema["height"], schema["width"]), dtype=dtype, buffer=data,
+                      strides=(schema["row_step"], schema["point_step"])).reshape(-1)

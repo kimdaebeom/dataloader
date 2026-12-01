@@ -10,7 +10,7 @@
 - Confirm that `autodataloader` is still available as the PyPI distribution name.
 - Confirm maintainer identity and contact details.
 - Review upstream dataset licenses, citation requirements, and trademark terms.
-- Confirm that the Python sdist excludes ROS modules, launch/config/scripts, and tests.
+- Confirm that the wheel and sdist contain identical Python modules, including optional ROS modules. ROS build files, launch/config/scripts, and tests are excluded from the Python sdist.
 - Confirm that the wheel exposes only the ROS-independent CLI commands.
 
 The PyPI distribution name, Python import name, and ROS package name may differ. This project uses `autodataloader` for distribution and `dataloader` for both Python imports and ROS.
@@ -28,6 +28,7 @@ python3 -m pip install --upgrade build twine
 python3 -m unittest discover -s tests -v
 python3 -m build
 python3 -m twine check dist/*
+python3 scripts/check_distributions.py
 ```
 
 Install the wheel into a clean environment and check all commands:

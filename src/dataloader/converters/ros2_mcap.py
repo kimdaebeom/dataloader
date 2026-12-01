@@ -304,7 +304,7 @@ class Ros2McapConverter(BaseConverter):
         topic_mapping = _topic_mapping(information)
         expected_messages = int(information.get("message_count", 0))
         lidar_dir = sequence_dir / "sensors" / "lidar" / "livox"
-        lidar_metadata_path = sequence_dir / "sensors" / "lidar" / "livox_frames.csv"
+        lidar_metadata_path = sequence_dir / "metadata" / "messages.csv"
         imu_path = sequence_dir / "sensors" / "imu" / "imu.csv"
         gps_path = sequence_dir / "sensors" / "gps" / "navsatfix.csv"
         imu_path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,7 +323,12 @@ class Ros2McapConverter(BaseConverter):
             )
             imu_handle = stack.enter_context(imu_path.open("w", newline=""))
             gps_handle = stack.enter_context(gps_path.open("w", newline=""))
-            lidar_metadata_writer = csv.writer(lidar_metadata_handle)
+            metadata_writer = csv.DictWriter(lidar_metadata_handle, fieldnames=[
+                "timestamp_ns", "sensor", "header_timestamp_ns", "log_timestamp_ns",
+                "publish_timestamp_ns", "frame_id", "timebase_ns", "lidar_id",
+                "point_count", "reserved",
+            ])
+            metadata_writer.writeheader()
             imu_writer = csv.writer(imu_handle)
             gps_writer = csv.writer(gps_handle)
             for mcap_path in paths:
@@ -357,9 +362,7 @@ class Ros2McapConverter(BaseConverter):
                                     "duplicate livox timestamp: {}".format(stamp)
                                 )
                             provisional_path.rename(output_path)
-                            lidar_metadata_writer.writerow(
-                                (stamp, lidar_id, point_num, frame_id)
-                            )
+
                             source_path = output_path
                             source_filename = output_path.name
                         elif sensor == "imu":
@@ -384,6 +387,19 @@ class Ros2McapConverter(BaseConverter):
                                 "duplicate {} timestamp: {}".format(sensor, stamp)
                             )
                         seen_stamps[sensor].add(stamp)
+                        original = _CdrReader(message.data)
+                        header_stamp, recorded_frame = original.header()
+                        metadata = {"timestamp_ns": stamp, "sensor": sensor,
+                                    "header_timestamp_ns": header_stamp,
+                                    "log_timestamp_ns": message.log_time,
+                                    "publish_timestamp_ns": message.publish_time,
+                                    "frame_id": recorded_frame}
+                        if sensor == "livox":
+                            metadata["timebase_ns"] = original.unpack("Q", 8)
+                            metadata["point_count"] = original.unpack("I", 4)
+                            metadata["lidar_id"] = original.unpack("B", 1)
+                            metadata["reserved"] = bytes(original.values("B", 3, 1)).hex()
+                        metadata_writer.writerow(metadata)
                         row = {
                             "timestamp_ns": stamp,
                             "sensor": sensor,

@@ -13,6 +13,7 @@ python3 -m compileall -q src scripts launch
 bash -n scripts/convert_sequences.sh
 python3 -m build
 python3 -m twine check dist/*
+python3 scripts/check_distributions.py
 ```
 
 Use a temporary virtual environment to verify that the wheel does not rely on files from the source checkout.
@@ -32,7 +33,11 @@ src/dataloader/
 ├── dataset.py        # ROS-independent reader
 ├── lidar.py          # packed LiDAR format definitions
 ├── validation.py     # structural and binary validation
-├── player.py         # shared ROS playback implementation
+├── player.py         # ROS publishers, controls and ordered playback
+├── playback_messages.py # decoding and serialization without ROS entities
+├── playback_buffer.py # bounded thread/process read-ahead
+├── playback_clock.py  # monotonic playback timing
+├── metadata.py        # recorded frame metadata
 └── ros_compat.py     # ROS 1/ROS 2 runtime bridge
 ```
 

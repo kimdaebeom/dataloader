@@ -158,11 +158,12 @@ DATASET_DEFINITIONS = {
                 "suffix": ".bin",
                 "topic": "/livox/lidar",
                 "frame_id": "livox_frame",
-                "frame_metadata": "sensors/lidar/livox_frames.csv",
+                "frame_metadata": "metadata/messages.csv",
             },
             "imu": {
                 "kind": "csv",
                 "format": "ros_imu",
+                "frame_metadata": "metadata/messages.csv",
                 "out_file": "sensors/imu/imu.csv",
                 "topic": "/livox/imu",
                 "frame_id": "livox_frame",
@@ -170,6 +171,7 @@ DATASET_DEFINITIONS = {
             "gps": {
                 "kind": "csv",
                 "format": "ros_navsatfix",
+                "frame_metadata": "metadata/messages.csv",
                 "out_file": "sensors/gps/navsatfix.csv",
                 "topic": "/gps/fix",
                 "frame_id": "gps",

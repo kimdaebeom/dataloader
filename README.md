@@ -29,7 +29,7 @@ Install the public package from PyPI:
 python3 -m pip install autodataloader
 ```
 
-The distribution is named `autodataloader`; import it as `dataloader`. The PyPI package installs only the ROS-independent conversion, reading, validation, and inspection tools.
+The distribution is named `autodataloader`; import it as `dataloader`. The PyPI command-line tools provide ROS-independent conversion, reading, validation, and inspection. Optional playback modules require ROS; build the ROS package from a source checkout as described below.
 
 #### ROS 1
 
@@ -181,3 +181,9 @@ SemanticKITTI currently expects the preprocessed `pcd/` plus `odom_tum.txt` layo
 </details>
 
 Released under the [MIT License](https://github.com/kimdaebeom/dataloader/blob/master/LICENSE).
+
+
+For timestamp preservation, invalid-data handling, completion reports, and full
+payload checks, see [playback and validation](docs/ros-playback.md#timestamp-fidelity-and-invalid-data).
+The [release candidate notes](docs/playback-release-notes.md) distinguish verified
+behavior from storage, middleware and target-machine checks that remain open.

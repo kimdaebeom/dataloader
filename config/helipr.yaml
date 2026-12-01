@@ -10,7 +10,8 @@ keyboard_control: true
 control_ui: true
 start_paused: true
 
-# 0-based LiDAR frame index range, using primary_lidar timestamps.
+# Default 0/-1 replays all enabled sensor events, including pre/post LiDAR data.
+# Explicit frame boundaries trim by primary_lidar timestamps (0-based, inclusive).
 # HeLiPR can use ouster, velodyne, livox_avia, or aeva as primary_lidar
 # if that sensor exists in the converted sequence.
 primary_lidar: ouster

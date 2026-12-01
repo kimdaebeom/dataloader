@@ -3,6 +3,8 @@
 import argparse
 import csv
 import json
+import hashlib
+import math
 import os
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -11,7 +13,8 @@ from pathlib import Path
 import yaml
 
 from .common import FORMAT_VERSION
-from .lidar import UnsupportedPointCloudFormat, point_step
+from .lidar import UnsupportedPointCloudFormat, point_step, read_structured_points, read_native_points, native_point_dtype
+from .metadata import load_frame_metadata
 from .pose_utils import timestamp_to_ns
 
 
@@ -94,8 +97,8 @@ def _validate_pose_file(path, report):
     return count
 
 
-def validate_dataset(sequence_dir):
-    """Validate one converted sequence without loading point-cloud payloads."""
+def validate_dataset(sequence_dir, check_payloads=False):
+    """Validate timeline, sensor tables and metadata; optionally read every payload."""
     root = Path(sequence_dir).expanduser().resolve()
     report = ValidationReport(root)
     manifest_path = root / "manifest.yaml"
@@ -132,6 +135,11 @@ def validate_dataset(sequence_dir):
     if not isinstance(sensors, dict):
         report.add("error", "invalid_sensors", "manifest sensors must be a mapping")
         sensors = {}
+
+    invalid_sensors = [sensor for sensor, spec in sensors.items() if not isinstance(spec, dict)]
+    for sensor in invalid_sensors:
+        report.add("error", "invalid_sensor", "{} sensor specification must be a mapping".format(sensor))
+    sensors = {sensor: spec for sensor, spec in sensors.items() if isinstance(spec, dict)}
 
     for sensor, spec in sensors.items():
         frame_metadata = spec.get("frame_metadata")
@@ -177,6 +185,9 @@ def validate_dataset(sequence_dir):
 
     storage_mode = manifest.get("storage_mode", "")
     previous_key = None
+    sensor_stamps = {}
+    duplicate_events = set()
+    payload_events = []
     event_counts = Counter()
     unique_paths = set()
     checked_point_files = set()
@@ -203,6 +214,8 @@ def validate_dataset(sequence_dir):
                         "timeline line {} has an invalid timestamp".format(line_number),
                     )
                     continue
+                if stamp < 0:
+                    report.add("error", "negative_timestamp", "timeline line {} has a negative timestamp".format(line_number))
                 sensor = row.get("sensor", "")
                 relative = row.get("relative_path", "")
                 if sensor not in sensors:
@@ -222,6 +235,11 @@ def validate_dataset(sequence_dir):
                 start_stamp = stamp if start_stamp is None else min(start_stamp, stamp)
                 end_stamp = stamp if end_stamp is None else max(end_stamp, stamp)
                 event_counts[sensor] += 1
+                sensor_stamps.setdefault(sensor, []).append(stamp)
+                identity = (sensor, stamp, relative)
+                if identity in duplicate_events:
+                    report.add("error", "duplicate_event", "duplicate timeline event: {}".format(identity))
+                duplicate_events.add(identity)
 
                 if not relative:
                     report.add(
@@ -255,6 +273,8 @@ def validate_dataset(sequence_dir):
                     report.add("error", "file_missing", "file not found: {}".format(path))
                     continue
                 spec = sensors.get(sensor, {})
+                if spec.get("kind") in ("pointcloud", "livox_custom", "pointcloud2"):
+                    payload_events.append((sensor, stamp, relative, path))
                 if (
                     spec.get("kind") in ("pointcloud", "livox_custom")
                     and str(path) not in checked_point_files
@@ -303,6 +323,88 @@ def validate_dataset(sequence_dir):
             ),
         )
 
+    csv_counts, metadata_indices, schema_tables = {}, {}, {}
+    csv_widths = {"ros_imu": 38, "xsens_imu": 8, "ros_navsatfix": 16, "mulran_gps": 13}
+    for sensor, spec in sensors.items():
+        if not isinstance(spec, dict):
+            continue
+        fmt = spec.get("format", "")
+        if fmt in csv_widths:
+            stamps = set()
+            path = root / spec.get("out_file", "")
+            try:
+                with path.open(newline="") as handle:
+                    for number, row in enumerate(csv.reader(handle), 1):
+                        if not row or row[0] in ("timestamp", "timestamp_ns", "time"):
+                            continue
+                        try:
+                            stamp = int(row[0])
+                            if stamp < 0 or len(row) < csv_widths[fmt]:
+                                raise ValueError("negative timestamp or incomplete row")
+                            if fmt == "xsens_imu" and len(row) not in (8, 17):
+                                raise ValueError("Xsens row must contain 8 or 17 columns")
+                            if stamp in stamps:
+                                report.add("error", "duplicate_csv_timestamp", "{}:{} timestamp {} is ambiguous".format(path, number, stamp))
+                            stamps.add(stamp)
+                            if "imu" in fmt and not all(math.isfinite(float(v)) for v in row[1:]):
+                                raise ValueError("non-finite IMU measurement")
+                        except (ValueError, TypeError) as exc:
+                            report.add("error", "invalid_csv_row", "{}:{} {}".format(path, number, exc))
+                missing = set(sensor_stamps.get(sensor, ())) - stamps
+                if missing:
+                    report.add("error", "csv_timeline_mismatch", "{} has {} timeline timestamps without CSV rows; first {}".format(sensor, len(missing), min(missing)))
+                csv_counts[sensor] = len(stamps)
+            except (OSError, csv.Error) as exc:
+                report.add("error", "csv_read_failed", "{}: {}".format(path, exc))
+        if spec.get("frame_metadata"):
+            try:
+                path = (root / spec["frame_metadata"]).resolve()
+                if root not in path.parents:
+                    continue  # Already diagnosed by the metadata path check.
+                metadata_indices[sensor] = load_frame_metadata(path, sensor)
+            except (OSError, ValueError, KeyError, csv.Error) as exc:
+                report.add("error", "invalid_frame_metadata", "{}: {}".format(sensor, exc))
+        if fmt == "native_ros_pointcloud2_payload":
+            try:
+                name = spec.get("schema_file") or ("tpt_extension.json" if manifest.get("dataset") == "tpt_bench" else "")
+                path = (root / name).resolve()
+                if not name or root not in path.parents:
+                    raise ValueError("native PointCloud2 requires a local schema_file")
+                schema_tables[sensor] = json.loads(path.read_text())["cloud_schemas"]
+                for schema in schema_tables[sensor].values():
+                    native_point_dtype(schema)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                report.add("error", "invalid_point_schema", "{}: {}".format(sensor, exc))
+
+    payload_checked, payload_bytes, checksum_checked = 0, 0, 0
+    for sensor, stamp, relative, path in payload_events:
+        spec = sensors[sensor]
+        index = metadata_indices.get(sensor, {})
+        meta = index.get((stamp, relative), index.get((stamp, ""), {}))
+        try:
+            schema = None
+            if spec.get("format") == "native_ros_pointcloud2_payload":
+                schema = schema_tables[sensor][meta["schema_id"]]
+                if path.stat().st_size != schema["height"] * schema["row_step"]:
+                    raise ValueError("payload size does not match PointCloud2 schema")
+            if check_payloads:
+                if schema is not None:
+                    read_native_points(path, schema)
+                else:
+                    read_structured_points(path, spec["format"], stamp)
+                payload_checked += 1
+                payload_bytes += path.stat().st_size
+                if meta.get("payload_sha256"):
+                    digest = hashlib.sha256()
+                    with path.open("rb") as handle:
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(block)
+                    checksum_checked += 1
+                    if digest.hexdigest() != meta["payload_sha256"]:
+                        raise ValueError("recorded payload SHA-256 mismatch")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            report.add("error", "invalid_payload", "{}: {}".format(path, exc))
+
     pose_files = set()
     pose_rows = 0
     for group in manifest.get("poses", {}).values():
@@ -344,6 +446,16 @@ def validate_dataset(sequence_dir):
         "pose_files": len(pose_files),
         "pose_rows": pose_rows,
         "duration_ns": 0 if start_stamp is None else end_stamp - start_stamp,
+        "csv_rows": csv_counts,
+        "payloads_checked": payload_checked, "payload_bytes_checked": payload_bytes,
+        "payload_checksums_checked": checksum_checked,
+        "timestamp_summary": {
+            sensor: {"count": len(stamps), "zero": stamps.count(0),
+                     "duplicates": len(stamps) - len(set(stamps)),
+                     "first_ns": min(stamps), "last_ns": max(stamps),
+                     "max_gap_ns": max((b-a for a,b in zip(stamps, stamps[1:])), default=0)}
+            for sensor, stamps in sensor_stamps.items() if stamps
+        },
     }
     return report
 
@@ -351,13 +463,14 @@ def validate_dataset(sequence_dir):
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Validate a converted dataset sequence.")
     parser.add_argument("sequence_dir")
+    parser.add_argument("--check-payloads", action="store_true", help="Read every supported LiDAR payload and verify recorded checksums.")
     parser.add_argument("--json", action="store_true", help="Print a machine-readable report.")
     return parser
 
 
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
-    report = validate_dataset(args.sequence_dir)
+    report = validate_dataset(args.sequence_dir, check_payloads=args.check_payloads)
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     else:

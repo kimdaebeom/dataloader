@@ -41,30 +41,8 @@ jobs:
           check-wheel-contents dist/*.whl
           test ! -e "$(dirname "$(command -v dataloader-convert)")/dataloader-player"
           dataloader-mcap-bags --help
-      - name: Verify core source distribution
-        run: |
-          python - <<'PY'
-          import tarfile
-          from pathlib import Path
-
-          archive = next(Path("dist").glob("*.tar.gz"))
-          forbidden = (
-              "CMakeLists.txt",
-              "package.xml",
-              "config/",
-              "docs/",
-              "launch/",
-              "scripts/",
-              "src/dataloader/player.py",
-              "src/dataloader/ros_compat.py",
-              "tests/",
-          )
-          with tarfile.open(archive) as handle:
-              members = ["/".join(Path(name).parts[1:]) for name in handle.getnames()]
-          included = [name for name in members if name in forbidden or name.startswith(forbidden)]
-          if included:
-              raise SystemExit("unexpected files in Python sdist: {}".format(included))
-          PY
+      - name: Verify matching distribution contents
+        run: python scripts/check_distributions.py
       - uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions

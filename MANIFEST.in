@@ -1,6 +1,3 @@
 include LICENSE
 include README.md
-exclude src/dataloader/player.py
-exclude src/dataloader/playback_ui.py
-exclude src/dataloader/ros_compat.py
 prune tests

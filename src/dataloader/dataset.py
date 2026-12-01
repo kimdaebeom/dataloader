@@ -1,6 +1,8 @@
 """ROS-independent reader for converted dataloader sequences."""
 
 import csv
+import json
+from numbers import Integral
 import os
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
@@ -10,8 +12,15 @@ import numpy as np
 import yaml
 
 from .common import FORMAT_VERSION
-from .lidar import point_dtype, read_structured_points, standard_points
+from .lidar import point_dtype, read_structured_points, standard_points, read_native_points
+from .metadata import load_frame_metadata
 from .pose_utils import quat_to_matrix, timestamp_to_ns
+
+
+def _integer_ns(value):
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError("time queries require integer nanoseconds")
+    return int(value)
 
 
 def _local_metadata_path(root, raw_path, label):
@@ -46,9 +55,12 @@ class Event:
     kind: str
     format: str
     frame_id: str = ""
+    header_timestamp_ns: int = None
+    timebase_ns: int = None
+    point_schema: dict = None
 
     def as_lidar(self):
-        if self.kind not in ("pointcloud", "livox_custom"):
+        if self.kind not in ("pointcloud", "livox_custom", "pointcloud2"):
             raise TypeError("{} is not a LiDAR event".format(self.sensor))
         return LidarFrame(
             timestamp_ns=self.timestamp_ns,
@@ -56,7 +68,8 @@ class Event:
             path=self.path,
             kind=self.kind,
             format=self.format,
-            frame_id=self.frame_id,
+            frame_id=self.frame_id, header_timestamp_ns=self.header_timestamp_ns,
+            timebase_ns=self.timebase_ns, point_schema=self.point_schema,
         )
 
 
@@ -64,6 +77,8 @@ class Event:
 class LidarFrame(Event):
     def structured(self):
         """Return all fields using the sensor format's packed NumPy dtype."""
+        if self.point_schema is not None:
+            return read_native_points(self.path, self.point_schema)
         return read_structured_points(self.path, self.format, self.timestamp_ns)
 
     def numpy(self):
@@ -72,6 +87,8 @@ class LidarFrame(Event):
 
     @property
     def fields(self):
+        if self.point_schema is not None:
+            return tuple(f["name"] for f in self.point_schema["fields"])
         return point_dtype(self.format, self.timestamp_ns).names
 
 
@@ -127,10 +144,29 @@ class Dataset:
         if not timeline_path.is_file():
             raise FileNotFoundError("timeline not found: {}".format(timeline_path))
         events = []
+        metadata, schemas = {}, {}
+        for sensor, spec in self.sensors.items():
+            if spec.get("frame_metadata"):
+                path = _local_metadata_path(self.root, spec["frame_metadata"], "frame metadata")
+                metadata[sensor] = load_frame_metadata(path, sensor)
+            if spec.get("format") == "native_ros_pointcloud2_payload":
+                name = spec.get("schema_file") or ("tpt_extension.json" if self.dataset == "tpt_bench" else "")
+                if not name:
+                    raise ValueError("native PointCloud2 requires schema_file")
+                schemas[sensor] = json.loads(_local_metadata_path(self.root, name, "schema file").read_text())["cloud_schemas"]
+        previous = None
         with timeline_path.open("r", newline="") as handle:
             for row in csv.DictReader(handle):
                 sensor = row["sensor"]
-                spec = self.sensors.get(sensor, {})
+                if sensor not in self.sensors:
+                    raise ValueError("unknown timeline sensor: " + sensor)
+                spec = self.sensors[sensor]
+                stamp = int(row["timestamp_ns"])
+                if stamp < 0 or (previous is not None and stamp < previous):
+                    raise ValueError("invalid or backwards timeline timestamp")
+                previous = stamp
+                index = metadata.get(sensor, {})
+                meta = index.get((stamp, row["relative_path"]), index.get((stamp, ""), {}))
                 path = _event_path(
                     self.root,
                     row["relative_path"],
@@ -138,12 +174,15 @@ class Dataset:
                 )
                 events.append(
                     Event(
-                        timestamp_ns=int(row["timestamp_ns"]),
+                        timestamp_ns=stamp,
                         sensor=sensor,
                         path=path,
                         kind=spec.get("kind", ""),
                         format=spec.get("format", ""),
-                        frame_id=spec.get("frame_id", ""),
+                        frame_id=meta.get("frame_id", spec.get("frame_id", "")),
+                        header_timestamp_ns=int(meta["header_timestamp_ns"]) if meta.get("header_timestamp_ns") not in (None, "") else None,
+                        timebase_ns=int(meta["timebase_ns"]) if meta.get("timebase_ns") not in (None, "") else None,
+                        point_schema=schemas[sensor][meta["schema_id"]] if sensor in schemas else None,
                     )
                 )
         events.sort(key=lambda event: (event.timestamp_ns, event.sensor))
@@ -168,8 +207,8 @@ class Dataset:
         """Return sensor events in the inclusive timestamp interval."""
         events = self._events_by_sensor.get(sensor, ())
         stamps = self._stamps_by_sensor.get(sensor, ())
-        left = bisect_left(stamps, int(start_ns))
-        right = bisect_right(stamps, int(end_ns))
+        left = bisect_left(stamps, _integer_ns(start_ns))
+        right = bisect_right(stamps, _integer_ns(end_ns))
         return tuple(events[left:right])
 
     def nearest(self, sensor, timestamp_ns):
@@ -178,7 +217,7 @@ class Dataset:
         stamps = self._stamps_by_sensor.get(sensor, ())
         if not events:
             return None
-        stamp = int(timestamp_ns)
+        stamp = _integer_ns(timestamp_ns)
         index = bisect_left(stamps, stamp)
         if index == 0:
             return events[0]
@@ -244,7 +283,7 @@ class Dataset:
         if not poses:
             return None
         stamps = [pose.timestamp_ns for pose in poses]
-        stamp = int(timestamp_ns)
+        stamp = _integer_ns(timestamp_ns)
         index = bisect_left(stamps, stamp)
         if index == 0:
             return poses[0]
